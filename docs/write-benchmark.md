@@ -11,7 +11,7 @@ just bench-write --latency-ms 1           # add 1 ms each way between loader and
 ```
 
 It needs Docker (or a loopback database of your own in `BENCH_DATABASE_URL`) and starts a pinned
-`postgres:18-alpine` on a random loopback port, removed with its volume when the run ends. It is
+`postgres:19-alpine` on a random loopback port, removed with its volume when the run ends. It is
 outside `just check`.
 
 ## What it measures
