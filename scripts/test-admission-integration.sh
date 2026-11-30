@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-postgres_image="postgres:18-alpine@sha256:d3e1620b530c944afa6e887d22eb899824da68e19c52024bf98f5220c88a65b2"
+postgres_image="postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f"
 rabbitmq_image="${RABBITMQ_INTEGRATION_IMAGE:-rabbitmq:4-management@sha256:c200fd496482cda18c412be4e6f244830e1e75949b8cf5f0e887cea9ea456109}"
 postgres_container="musicbrainz-admission-postgres-$$"
 rabbitmq_container="musicbrainz-admission-rabbitmq-$$"

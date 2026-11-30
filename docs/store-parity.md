@@ -20,7 +20,7 @@ By their own delivery handlers, not by a reimplementation of either.
 
 | Side | Entry point | Store |
 | --- | --- | --- |
-| This loader | `brainztableinator.on_data_message` | `postgres:18-alpine`, promoted schema applied by `groovemap-database-schema` |
+| This loader | `brainztableinator.on_data_message` | `postgres:19-alpine`, promoted schema applied by `groovemap-database-schema` |
 | The enricher | `brainzgraphinator.on_artist_message` and its three siblings | `neo4j:2026-community` |
 
 Each handler is patched onto a live connection exactly as that service's own integration
