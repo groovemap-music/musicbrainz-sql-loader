@@ -402,6 +402,47 @@ class TestDbClientMetricsFireViaSharedWrapper:
 
 
 # ===========================================================================
+# Bucket boundaries of the seconds-valued histograms
+# ===========================================================================
+
+
+class TestDurationHistogramsUseSecondsBuckets:
+    """The SDK's default boundaries (0, 5, 10, 25, ...) suit milliseconds, so a duration
+    recorded in seconds would land in the first bucket and its percentiles would mean
+    nothing. A 30 ms observation must resolve to the 0.025-0.05 s bucket."""
+
+    @pytest.mark.parametrize(
+        "name",
+        ["groovemap.pipeline.message.duration", "groovemap.pipeline.batch.flush.duration", "messaging.client.operation.duration"],
+    )
+    def test_this_services_histograms(self, collector: Collector, name: str) -> None:
+        bt._record_pipeline_message("artist", "processed", 0.03)
+        bt._record_batch_flush("artist", 1, 0.03, "ok")
+        bt._record_consumed_message(ARTISTS_QUEUE, 0.03, None)
+
+        (point,) = collector.points(name)
+        _assert_in_the_fifty_millisecond_bucket(point)
+
+    @pytest.mark.parametrize(
+        ("name", "record"),
+        [
+            ("db.client.operation.duration", lambda: runtime_metrics.record_db_operation("postgresql", "session", 0.03)),
+            ("db.client.connection.wait_time", lambda: runtime_metrics.record_pool_wait("postgresql", 0.03)),
+        ],
+    )
+    def test_the_runtime_histograms_this_service_exports(self, collector: Collector, name: str, record: Any) -> None:
+        record()
+
+        (point,) = collector.points(name)
+        _assert_in_the_fifty_millisecond_bucket(point)
+
+
+def _assert_in_the_fifty_millisecond_bucket(point: Any) -> None:
+    bucket = list(point.bucket_counts).index(1)
+    assert (point.explicit_bounds[bucket - 1], point.explicit_bounds[bucket]) == (0.025, 0.05)
+
+
+# ===========================================================================
 # process {queue} — the CONSUMER span
 # ===========================================================================
 
