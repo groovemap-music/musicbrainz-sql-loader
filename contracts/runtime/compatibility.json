@@ -1,6 +1,6 @@
 {
   "runtime_repository": "https://github.com/groovemap-music/python-libraries",
-  "runtime_commit": "87c0d75ca457bd38b14e6ce6f713098a2b4c5e26",
-  "required_capability": "Bounded /logs file rotation via RotatingFileHandler, LOG_FILE_MAX_BYTES/LOG_FILE_BACKUP_COUNT (gm-python-libraries-dg-9wo9); shared cancellation-safe WriteAdmission with callback and SQL-scope drain for pool-capped writers (gm-python-libraries-9c2); LOG_FILE override with console fallback when the log file cannot be opened (gm-python-libraries-gyq)",
+  "runtime_commit": "c440b6f8c23850ab20eb2851d4603cb63a58ce91",
+  "required_capability": "Bounded /logs file rotation via RotatingFileHandler, LOG_FILE_MAX_BYTES/LOG_FILE_BACKUP_COUNT (gm-python-libraries-dg-9wo9); shared cancellation-safe WriteAdmission with callback and SQL-scope drain for pool-capped writers (gm-python-libraries-9c2); LOG_FILE override with console fallback when the log file cannot be opened (gm-python-libraries-gyq); seconds-scale duration histogram buckets, exported as SECONDS_DURATION_BUCKETS (gm-python-libraries-ggkm)",
   "producer_contract_commit": "ae01d967e72e18c82cac2e844daa1dfeb81a32a6"
 }

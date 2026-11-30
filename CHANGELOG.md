@@ -3,6 +3,12 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## Unreleased
+
+### Release notes
+
+Moves `groovemap-runtime` from `87c0d75` to `c440b6f`. The `db.client.operation.duration`, `db.client.connection.wait_time`, `messaging.client.operation.duration`, `groovemap.pipeline.message.duration` and `groovemap.pipeline.batch.flush.duration` histograms now use seconds-scale bucket boundaries (0.1 ms to 60 s). Before this, the SDK's millisecond-scale defaults put nearly every observation in the first bucket, so percentiles from earlier data are not meaningful. Metric names and units are unchanged. Update any query that hard-codes an old `le` value, and do not read percentiles over a window that spans the upgrade. No configuration or schema change. The runtime's other changes in this range (`AsyncBatchEngine` hold and write bounds, Person name stripping) are in code this loader does not use.
+
 ## v0.8.0 (2026-11-10)
 
 ### Release notes

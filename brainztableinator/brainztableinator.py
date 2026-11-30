@@ -39,6 +39,7 @@ from common import (
     start_event_loop_monitor,
 )
 from common.postgres_resilient import is_permanent_operational_error
+from common.runtime_metrics import SECONDS_DURATION_BUCKETS
 from opentelemetry.trace import SpanKind, Status, StatusCode
 from orjson import loads
 from psycopg.errors import DataError, IntegrityError, InterfaceError, OperationalError
@@ -136,6 +137,7 @@ def _build_instruments() -> dict[str, Any]:
             PIPELINE_MESSAGE_DURATION,
             unit="s",
             description="Duration of handling one MusicBrainz pipeline message.",
+            explicit_bucket_boundaries_advisory=list(SECONDS_DURATION_BUCKETS),
         ),
         PIPELINE_BATCH_SIZE: meter.create_histogram(
             PIPELINE_BATCH_SIZE,
@@ -146,6 +148,7 @@ def _build_instruments() -> dict[str, Any]:
             PIPELINE_BATCH_FLUSH_DURATION,
             unit="s",
             description="Duration of flushing one relationship/external-link batch to PostgreSQL.",
+            explicit_bucket_boundaries_advisory=list(SECONDS_DURATION_BUCKETS),
         ),
         PIPELINE_CONSUMERS_ACTIVE: meter.create_up_down_counter(
             PIPELINE_CONSUMERS_ACTIVE,
@@ -167,6 +170,7 @@ def _build_instruments() -> dict[str, Any]:
             MESSAGING_OPERATION_DURATION,
             unit="s",
             description="Duration of a messaging client operation.",
+            explicit_bucket_boundaries_advisory=list(SECONDS_DURATION_BUCKETS),
         ),
     }
 
