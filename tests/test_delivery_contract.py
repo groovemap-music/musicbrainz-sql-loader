@@ -24,7 +24,7 @@ import brainztableinator.brainztableinator as service
 
 
 ROOT = Path(__file__).parent.parent
-RUNTIME_REVISION = "87c0d75ca457bd38b14e6ce6f713098a2b4c5e26"
+RUNTIME_REVISION = "c440b6f8c23850ab20eb2851d4603cb63a58ce91"
 
 
 class _UnreviewedClassError(OperationalError):

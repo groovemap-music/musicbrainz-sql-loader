@@ -116,6 +116,9 @@ the singular canonical entity type (`artist`, `label`, `release-group`, `release
 | `groovemap.pipeline.reconnects` | counter | `system` |
 | `groovemap.pipeline.circuit_breaker.state` | observable gauge | `system` |
 
+The `s` histograms use the bucket boundaries in `groovemap-runtime`'s
+`SECONDS_DURATION_BUCKETS` (0.1 ms to 60 s), because the SDK defaults suit milliseconds.
+
 `db.client.operation.duration`, `groovemap.pipeline.reconnects`, and
 `groovemap.pipeline.circuit_breaker.state` come from the `groovemap-runtime` adapters rather
 than this repository. The shared package also owns the `process.*`, `cpython.gc.*`, and
