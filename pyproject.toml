@@ -59,10 +59,10 @@ packages = ["brainztableinator"]
 exclude-newer = "7 days"
 # The schema producer's historical runtime URL is immutable; its dev dependency must resolve
 # against this loader's active tested runtime rather than force two revisions into one env.
-override-dependencies = ["groovemap-runtime[neo4j,otel,postgres,rabbitmq] @ git+https://github.com/groovemap-music/python-libraries.git@87c0d75ca457bd38b14e6ce6f713098a2b4c5e26"]
+override-dependencies = ["groovemap-runtime[neo4j,otel,postgres,rabbitmq] @ git+https://github.com/groovemap-music/python-libraries.git@c440b6f8c23850ab20eb2851d4603cb63a58ce91"]
 
 [tool.uv.sources]
-groovemap-runtime = { git = "https://github.com/groovemap-music/python-libraries.git", rev = "87c0d75ca457bd38b14e6ce6f713098a2b4c5e26" }
+groovemap-runtime = { git = "https://github.com/groovemap-music/python-libraries.git", rev = "c440b6f8c23850ab20eb2851d4603cb63a58ce91" }
 groovemap-database-schema = { git = "https://github.com/groovemap-music/database-schema.git", rev = "533204fad1505869a78372c795eb66481af18b93" }
 
 [tool.ruff]
