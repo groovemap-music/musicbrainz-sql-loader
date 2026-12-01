@@ -8,7 +8,10 @@ current network-backed Python vulnerability audit.
 
 `just image` builds the repository-named `musicbrainz-sql-loader:local` image, checks the
 installed service import, and proves that the image runs as numeric user and group
-`1000:1000`. `just release-dry-run` creates the wheel and source distribution, SHA-256
+`1000:1000`. A tagged release publishes one multi-platform index holding native
+`linux/amd64` and `linux/arm64` images. Each platform job runs only `just setup` and
+`just prepare-runtime-wheel` before building, so the Dockerfile must not copy anything that
+`just release-dry-run` produces. `just release-dry-run` creates the wheel and source distribution, SHA-256
 checksums, a CycloneDX SBOM, third-party notices, and provenance bound to the exact source
 revision. Neither command uploads a package, creates a tag, or changes repository settings.
 
