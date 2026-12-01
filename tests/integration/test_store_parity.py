@@ -69,13 +69,14 @@ from unittest.mock import patch
 import pytest
 import pytest_asyncio
 import structlog
-from common import AsyncPostgreSQLPool, Settlement
+from common import AsyncPostgreSQLPool, Settlement, WriteAdmission
 from groovemap_schema.postgres import create_postgres_schema
 from orjson import dumps
 from psycopg.conninfo import conninfo_to_dict
 
 import brainztableinator.brainztableinator as loader
 from brainztableinator._reconciliation import StaleChildRowPurge, reconciliation_columns_present
+from brainztableinator.config import MusicBrainzSQLLoaderConfig
 
 
 if TYPE_CHECKING:
@@ -631,24 +632,30 @@ async def _load(pool: AsyncPostgreSQLPool, driver: Any) -> dict[str, int]:
     assert enabled is True, "the parity lane needs the promoted schema: the purge is part of what it compares"
     loader._persistence_writer.set_refresh_updated_at(enabled)
 
-    purge = _RecordingPurge(pool, logger)
-    await _seed(pool, driver)
+    # `main` builds one write-admission budget per pool lifespan, sized to the pool, after the
+    # pool initializes. The handlers and the delete-reconciliation purge both draw from that one
+    # budget, and the purge refuses to run without it. Build the same budget here and hand it to
+    # both, so the harness exercises admission rather than bypassing it.
+    admission = WriteAdmission(MusicBrainzSQLLoaderConfig.postgres_pool_max_size)
+    purge = _RecordingPurge(pool, logger, admission=admission)
+    with patch.object(loader, "write_admission", admission):
+        await _seed(pool, driver)
 
-    for data_type, payload in _events(first_round=True):
-        await _deliver(data_type, payload, pool, driver, purge)
+        for data_type, payload in _events(first_round=True):
+            await _deliver(data_type, payload, pool, driver, purge)
 
-    boundary = await _age_every_child_row(pool)
+        boundary = await _age_every_child_row(pool)
 
-    for data_type, payload in _events(first_round=False):
-        await _deliver(data_type, payload, pool, driver, purge)
+        for data_type, payload in _events(first_round=False):
+            await _deliver(data_type, payload, pool, driver, purge)
 
-    # The four `extraction_complete` signals close the second extraction. Only the
-    # last one can fire the purge: both child tables are written by all four entity
-    # kinds, so purging earlier would delete what the others have not sent yet.
-    signal = _signal(boundary)
-    for index, data_type in enumerate(DATA_TYPES):
-        await _deliver(data_type, signal, pool, driver, purge)
-        assert purge.is_latched() is (index == len(DATA_TYPES) - 1)
+        # The four `extraction_complete` signals close the second extraction. Only the
+        # last one can fire the purge: both child tables are written by all four entity
+        # kinds, so purging earlier would delete what the others have not sent yet.
+        signal = _signal(boundary)
+        for index, data_type in enumerate(DATA_TYPES):
+            await _deliver(data_type, signal, pool, driver, purge)
+            assert purge.is_latched() is (index == len(DATA_TYPES) - 1)
 
     return dict(purge.deleted)
 
