@@ -7,9 +7,28 @@ postgres_container="musicbrainz-admission-postgres-$$"
 rabbitmq_container="musicbrainz-admission-rabbitmq-$$"
 config_dir="$(mktemp -d)"
 
+# Runs on success and failure. `--volumes` takes the anonymous volumes the PostgreSQL and
+# RabbitMQ images declare with each container; without it every run leaves two behind.
+# Only volumes mounted on this script's own containers are named, checked and removed.
 cleanup() {
-    docker rm --force "${postgres_container}" "${rabbitmq_container}" >/dev/null 2>&1 || true
+    local owned_volumes leaked_volumes volume
+    owned_volumes="$(docker inspect \
+        -f '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}' \
+        "${postgres_container}" "${rabbitmq_container}" 2>/dev/null || true)"
+    docker rm --force --volumes "${postgres_container}" "${rabbitmq_container}" >/dev/null 2>&1 || true
     rm -rf "${config_dir}"
+
+    # Check: none of the volumes this run owned may survive the run.
+    leaked_volumes=""
+    for volume in ${owned_volumes}; do
+        if docker volume inspect "${volume}" >/dev/null 2>&1; then
+            leaked_volumes="${leaked_volumes} ${volume}"
+        fi
+    done
+    if [[ -n "${leaked_volumes}" ]]; then
+        echo "Admission lane left anonymous volumes behind:${leaked_volumes}" >&2
+        exit 1
+    fi
 }
 trap cleanup EXIT
 
