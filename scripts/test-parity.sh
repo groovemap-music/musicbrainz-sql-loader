@@ -20,8 +20,8 @@ set -euo pipefail
 # keeps THIS repository's runtime in place, which is the answer parity wants anyway: both
 # stores have to derive media from one `common.media`, or the comparison would be
 # measuring a runtime skew rather than the loader. Every other dependency the enricher
-# has -- aio-pika, orjson, structlog, and the `neo4j` extra that arrives with
-# `groovemap-database-schema` -- is already in this repository's dev environment.
+# has -- aio-pika, orjson, structlog, and the Neo4j driver (the `neo4j-rust-ext` dev
+# dependency) -- is already in this repository's dev environment.
 #
 # `uv sync` removes the package again, so nothing here leaks into another lane.
 enricher_repository="https://github.com/groovemap-music/musicbrainz-graph-enricher.git"

@@ -27,6 +27,19 @@ def _instructions() -> list[str]:
     return instructions
 
 
+def test_image_installs_only_the_hashed_export_and_staged_wheels() -> None:
+    builder_runs = " ".join(line for line in _instructions() if line.startswith("RUN "))
+    installs = [command.strip() for command in builder_runs.split("&&") if "uv pip install" in command]
+    assert len(installs) == 2
+    assert "--require-hashes --only-binary :all: --requirements /wheels/requirements.txt" in installs[0]
+    assert installs[1].endswith("--no-deps /wheels/*.whl")
+
+
+def test_image_recipe_checks_the_installed_set_against_the_lock() -> None:
+    recipe = (ROOT / "Justfile").read_text().split("image: prepare-runtime-wheel\n", 1)[1].split("\n\n", 1)[0]
+    assert "scripts/check_image_deps.py musicbrainz-sql-loader:local" in recipe
+
+
 def test_image_metadata_uses_repository_name() -> None:
     assert 'org.opencontainers.image.title="musicbrainz-sql-loader"' in DOCKERFILE
     assert "github.com/groovemap-music/musicbrainz-sql-loader" in DOCKERFILE

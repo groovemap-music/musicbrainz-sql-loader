@@ -7,8 +7,16 @@ complete Git and worktree secret scans, and version consistency. `just audit` ad
 current network-backed Python vulnerability audit.
 
 `just image` builds the repository-named `musicbrainz-sql-loader:local` image, checks the
-installed service import, and proves that the image runs as numeric user and group
-`1000:1000`. A tagged release publishes one multi-platform index holding native
+installed service import, proves that the image runs as numeric user and group
+`1000:1000`, and checks that the image's installed distributions are exactly the `--no-dev`
+set in `uv.lock` (no distribution missing, extra, or at another version) with a clean
+`pip check`.
+
+The image resolves no Python dependencies of its own. `just prepare-runtime-wheel` exports the
+locked third-party set with hashes, and builds the `groovemap-runtime` wheel from the locked
+commit and the loader wheel. The Dockerfile installs the export with `--require-hashes` from
+binary wheels only, then the two first-party wheels with `--no-deps`. `just install-check`
+installs the same way. A tagged release publishes one multi-platform index holding native
 `linux/amd64` and `linux/arm64` images. Each platform job runs only `just setup` and
 `just prepare-runtime-wheel` before building, so the Dockerfile must not copy anything that
 `just release-dry-run` produces. `just release-dry-run` creates the wheel and source distribution, SHA-256

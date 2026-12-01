@@ -79,6 +79,7 @@ prepare-runtime-wheel:
 
 image: prepare-runtime-wheel
     bash scripts/build-image.sh
+    uv run python scripts/check_image_deps.py musicbrainz-sql-loader:local
     docker run --rm --entrypoint /app/.venv/bin/python musicbrainz-sql-loader:local -c 'import brainztableinator.brainztableinator'
     test "$(docker run --rm --entrypoint /usr/bin/id musicbrainz-sql-loader:local -u):$(docker run --rm --entrypoint /usr/bin/id musicbrainz-sql-loader:local -g)" = "1000:1000"
 
