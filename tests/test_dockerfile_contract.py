@@ -50,6 +50,25 @@ def test_local_and_published_images_use_repository_name() -> None:
     assert "repository-name: musicbrainz-sql-loader" in RELEASE_WORKFLOW
 
 
+def test_isolated_build_config_keeps_operator_cli_plugins() -> None:
+    # The temp config must point at the operator's cli-plugins dir, or buildx is invisible and
+    # docker silently uses the legacy builder (which cannot cross-build for linux/amd64 on arm64).
+    assert '"cliPluginsExtraDirs": [sys.argv[2]]' in BUILD_SCRIPT
+    assert 'operator_docker_config="${DOCKER_CONFIG:-${HOME}/.docker}"' in BUILD_SCRIPT
+    assert '"${operator_docker_config}/cli-plugins"' in BUILD_SCRIPT
+    # Only the plugin directory is written: no credential helper, auths or other config leak in.
+    assert "credsStore" not in BUILD_SCRIPT
+    assert '"auths"' not in BUILD_SCRIPT
+    assert BUILD_SCRIPT.count("json.dumps(") == 1
+
+
+def test_build_uses_buildx_and_fails_loudly_without_it() -> None:
+    version_check = BUILD_SCRIPT.index("buildx version")
+    build = BUILD_SCRIPT.index("buildx build --load")
+    assert version_check < build
+    assert 'docker --config "${docker_config}" build ' not in BUILD_SCRIPT
+
+
 def test_runtime_user_is_numeric_and_non_root() -> None:
     users = [line.removeprefix("USER ") for line in _instructions() if line.startswith("USER ")]
     assert users
