@@ -73,6 +73,14 @@ def test_dependabot_pull_requests_run_the_ordinary_required_ci_graph() -> None:
     assert PYTHON_LIBRARIES_REVISION in pyproject
 
 
+def test_the_staged_runtime_wheel_is_built_from_the_locked_commit() -> None:
+    """The runtime wheel carries no hash, so its source commit must be the one uv.lock records."""
+    script = (ROOT / "scripts" / "prepare-runtime-wheel.sh").read_text()
+    lock = (ROOT / "uv.lock").read_text()
+    assert f'expected="{PYTHON_LIBRARIES_REVISION}"' in script
+    assert set(re.findall(r"python-libraries\.git\?rev=([0-9a-f]{40})", lock)) == {PYTHON_LIBRARIES_REVISION}
+
+
 def test_release_is_tag_only_attested_and_repository_named() -> None:
     workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text()
 

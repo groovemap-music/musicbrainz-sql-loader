@@ -31,6 +31,18 @@ if ! runtime_is_valid; then
   git -C "${runtime_repo}" checkout --quiet "${expected}"
 fi
 
-mkdir -p .build/runtime
-find .build/runtime -type f -name '*.whl' -delete
+# Everything the image installs is staged here, so the Dockerfile resolves nothing: the
+# hash-pinned third-party set exported from uv.lock, plus the two first-party wheels that
+# have no registry hash. groovemap-runtime is a git source in the lock, so it is built from
+# the pinned commit instead of appearing in the export.
+mkdir -p .build/runtime .build/project
+find .build/runtime .build/project -type f -name '*.whl' -delete
 uv build --wheel --out-dir .build/runtime "${runtime_repo}"
+uv build --wheel --out-dir .build/project .
+uv export \
+  --frozen \
+  --no-dev \
+  --no-emit-project \
+  --no-emit-package groovemap-runtime \
+  --output-file .build/requirements.txt \
+  >/dev/null

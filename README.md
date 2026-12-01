@@ -204,8 +204,8 @@ operator-facing recipe surface is:
 | `just bump-preview` | Verify the Commitizen version-bump preview. |
 | `just check` | Run every preceding validation capability. |
 | `just audit` | Run the separate network-backed vulnerability audit. |
-| `just prepare-runtime-wheel` | Stage the pinned `groovemap-runtime` wheel for an image build. |
-| `just image` | Stage the pinned runtime wheel and build the local container image. |
+| `just prepare-runtime-wheel` | Stage the hash-pinned requirements and first-party wheels for an image build. |
+| `just image` | Stage the locked dependencies, build the local image, and check its installed set against `uv.lock`. |
 | `just bump` | Update local version files, changelog, and lock data without committing, tagging, or publishing. |
 | `just release-dry-run` | Run `check`, then assemble local release evidence without publishing. |
 
