@@ -87,7 +87,7 @@ bump-preview:
     uv run python scripts/check_bump_preview.py
 
 # Update local version metadata and changelog only; do not commit, tag, push, or publish.
-# scripts/bump_keeping_release_notes.py is vendored unmodified from groovemap-music/automation@63ea12036e3200aaf25c4816499f921ceeb76ffb.
+# scripts/bump_keeping_release_notes.py is vendored unmodified from groovemap-music/automation@d55ef787d397054b781473162aa6d475a9f376d9.
 # It keeps the hand-written `## Unreleased` notes under the new version as `### Release notes`.
 bump:
     uv run python scripts/bump_keeping_release_notes.py
