@@ -637,13 +637,28 @@ def get_health_data() -> dict[str, Any]:
 
 
 shutdown_requested = False
+# Signal number recorded by signal_handler and logged once by _announce_shutdown_signal().
+pending_shutdown_signal: int | None = None
 
 
 def signal_handler(signum: int, _frame: Any) -> None:
-    """Handle shutdown signals gracefully."""
-    global shutdown_requested
-    logger.info("🛑 Received signal, initiating graceful shutdown...", signum=signum)
+    """Record a shutdown request. Runs between bytecodes of the main thread, so it does no I/O.
+
+    A logger write here can re-enter a stdout write already in progress and raise
+    RuntimeError('reentrant call inside <stdout>'), so the receipt is logged from normal code.
+    """
+    global shutdown_requested, pending_shutdown_signal
+    pending_shutdown_signal = signum
     shutdown_requested = True
+
+
+def _announce_shutdown_signal() -> None:
+    """Log a recorded shutdown signal, once, from normal (non-signal) code."""
+    global pending_shutdown_signal
+    if pending_shutdown_signal is None:
+        return
+    logger.info("🛑 Received signal, initiating graceful shutdown...", signum=pending_shutdown_signal)
+    pending_shutdown_signal = None
 
 
 def get_connection() -> Any:
@@ -1685,6 +1700,7 @@ async def main() -> None:
     if amqp_connection is None:
         if shutdown_requested:
             # A signal arrived while connecting: that is a requested stop, not a failed start.
+            _announce_shutdown_signal()
             logger.info("🛑 Shutdown requested before the AMQP connection was established")
             await _close_pool_and_health(health_server)
             shutdown_telemetry()
@@ -1767,6 +1783,7 @@ async def main() -> None:
         except KeyboardInterrupt:
             logger.info("🛑 Received interrupt signal, shutting down gracefully")
         finally:
+            _announce_shutdown_signal()
             # Stop new deliveries FIRST, before the multi-second flush/teardown
             # below: a still-subscribed consumer keeps being handed messages it
             # can only leave unacked.

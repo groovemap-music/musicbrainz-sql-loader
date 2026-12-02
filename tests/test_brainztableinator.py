@@ -3,7 +3,10 @@
 import asyncio
 import contextlib
 import json
+import os
 import signal
+import subprocess
+import sys
 import time
 import uuid
 from typing import Any, ClassVar
@@ -2408,16 +2411,106 @@ class TestGetHealthDataExtended:
 class TestSignalHandlerExtended:
     """Extended tests for signal_handler function."""
 
-    def test_signal_handler_logs_signal_number(self) -> None:
-        """Test that signal handler logs the signal number."""
+    def test_signal_handler_does_no_logging(self) -> None:
+        """The handler runs between bytecodes; a logger write there can re-enter stdout."""
+        import brainztableinator.brainztableinator as bt
+
         with patch("brainztableinator.brainztableinator.logger") as mock_logger:
             signal_handler(signal.SIGINT, None)
 
-            mock_logger.info.assert_called_once()
+            mock_logger.info.assert_not_called()
 
+        assert bt.pending_shutdown_signal == signal.SIGINT
+        bt.shutdown_requested = False
+        bt.pending_shutdown_signal = None
+
+    def test_announce_shutdown_signal_logs_once_from_normal_code(self) -> None:
+        """The receipt recorded by the handler is logged once, with its signal number."""
         import brainztableinator.brainztableinator as bt
 
+        with patch("brainztableinator.brainztableinator.logger") as mock_logger:
+            signal_handler(signal.SIGTERM, None)
+            mock_logger.info.assert_not_called()
+
+            bt._announce_shutdown_signal()
+            bt._announce_shutdown_signal()
+
+            mock_logger.info.assert_called_once()
+            assert mock_logger.info.call_args.kwargs == {"signum": signal.SIGTERM}
+
+        assert bt.pending_shutdown_signal is None
         bt.shutdown_requested = False
+
+    def test_announce_shutdown_signal_is_silent_without_a_signal(self) -> None:
+        import brainztableinator.brainztableinator as bt
+
+        bt.pending_shutdown_signal = None
+        with patch("brainztableinator.brainztableinator.logger") as mock_logger:
+            bt._announce_shutdown_signal()
+
+            mock_logger.info.assert_not_called()
+
+
+_STDOUT_WRITER_PROGRAM = """
+import sys, time
+import signal
+import brainztableinator.brainztableinator as service
+signal.signal(signal.SIGTERM, service.signal_handler)
+signal.signal(signal.SIGINT, service.signal_handler)
+print("READY", flush=True)
+deadline = time.monotonic() + 5
+written = 0
+# Write to stdout in a tight loop until a signal is observed. Exit 3 if no signal arrives in time.
+while not service.shutdown_requested:
+    if time.monotonic() > deadline:
+        print("NO_SIGNAL", file=sys.stderr, flush=True)
+        sys.exit(3)
+    print("writing to stdout while a shutdown signal may land", written)
+    written += 1
+service._announce_shutdown_signal()
+print("GRACEFUL", file=sys.stderr, flush=True)
+"""
+
+
+class TestSignalDuringStdoutWrites:
+    """A real signal delivered while the process is writing to stdout must not crash it."""
+
+    def test_sigterm_during_stdout_writes_exits_gracefully(self) -> None:
+        """Repeated SIGTERMs land while the child is inside its stdout write loop.
+
+        The old handler logged from inside the signal callback, so a delivery during a
+        stdout write could raise RuntimeError('reentrant call inside <stdout>') and crash.
+        """
+        with subprocess.Popen(  # noqa: S603 -- fixed local regression program and current test interpreter
+            [sys.executable, "-c", _STDOUT_WRITER_PROGRAM],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as process:
+            assert process.stdout is not None
+            assert process.stdout.readline().strip() == "READY"
+            stdout_lines = []
+            signalled = False
+            for line in process.stdout:
+                stdout_lines.append(line)
+                if not signalled and len(stdout_lines) >= 200:
+                    signalled = True
+                    # Repeated deliveries widen the window in which a handler could land mid-write.
+                    for _ in range(20):
+                        if process.poll() is not None:
+                            break
+                        with contextlib.suppress(ProcessLookupError):
+                            os.kill(process.pid, signal.SIGTERM)
+                        time.sleep(0.002)
+            stderr = process.stderr.read() if process.stderr is not None else ""
+            returncode = process.wait(timeout=30)
+
+        assert signalled, "child stopped writing before any signal was sent"
+        assert "reentrant call" not in stderr
+        assert "Traceback" not in stderr, stderr
+        assert returncode == 0, stderr
+        assert "GRACEFUL" in stderr
+        assert any("Received signal" in line for line in stdout_lines)
 
 
 # ===========================================================================
