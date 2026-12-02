@@ -3,13 +3,19 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
-## Unreleased
+## v0.8.1 (2026-12-01)
 
 ### Release notes
 
 Moves `groovemap-runtime` from `87c0d75` to `c440b6f`. The `db.client.operation.duration`, `db.client.connection.wait_time`, `messaging.client.operation.duration`, `groovemap.pipeline.message.duration` and `groovemap.pipeline.batch.flush.duration` histograms now use seconds-scale bucket boundaries (0.1 ms to 60 s). Before this, the SDK's millisecond-scale defaults put nearly every observation in the first bucket, so percentiles from earlier data are not meaningful. Metric names and units are unchanged. Update any query that hard-codes an old `le` value, and do not read percentiles over a window that spans the upgrade. No configuration or schema change. The runtime's other changes in this range (`AsyncBatchEngine` hold and write bounds, Person name stripping) are in code this loader does not use.
 
 This release publishes a multi-platform image index holding native `linux/amd64` and `linux/arm64` images, so arm64 hosts no longer need emulation. Operators should pin the index digest, not a per-platform digest, so both platforms resolve to the same release.
+
+### Fix
+
+- **image**: keep buildx plugin visible to the isolated build config
+- **test**: remove admission-lane anonymous volumes on exit
+- **telemetry**: give the loader's duration histograms seconds-scale buckets
 
 ## v0.8.0 (2026-11-10)
 
