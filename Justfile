@@ -50,8 +50,9 @@ test-admission-integration:
 # Cross-store parity against musicbrainz-graph-enricher: the same fixture events into
 # this loader's PostgreSQL and the enricher's Neo4j, then a per-edge-label comparison
 # of the two graphs. Starts both pinned containers and removes them, and their
-# anonymous volumes, on the way out. Opt-in and outside `check` because it is the one
-# lane that needs Neo4j. Documented in docs/store-parity.md.
+# anonymous volumes, on the way out. Outside `check` because it is the one lane that
+# needs Neo4j; CI runs it as the `parity` job on every PR and push to main. Documented in
+# docs/store-parity.md.
 test-parity:
     bash scripts/test-parity.sh
 

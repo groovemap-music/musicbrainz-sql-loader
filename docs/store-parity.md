@@ -6,9 +6,12 @@ is a claim about two running systems, so `just test-parity` demonstrates it rath
 assuming it: the same fixture events go into both services, and the two graphs are read
 back and compared per edge label.
 
-The lane is opt-in and outside `just check`, because it is the only one in this
-repository that needs a second engine. It is not in CI either, for the same reason
-`discogs-sql-loader`'s equivalent lane is not.
+The lane is outside `just check`, because it is the only one in this repository that
+needs a second engine. CI runs it as its own `parity` job in `.github/workflows/ci.yml`,
+on every pull request and every push to `main`, so a parity failure fails CI. Nothing in
+the lane is skipped, deselected, marked `xfail` or retried. The job installs the same
+digest-pinned PostgreSQL and Neo4j images and the same pinned enricher revision as
+`scripts/test-parity.sh`, because it runs that script.
 
 ```bash
 just test-parity

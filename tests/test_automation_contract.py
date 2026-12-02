@@ -33,12 +33,13 @@ def test_dependabot_pull_requests_run_the_ordinary_required_ci_graph() -> None:
     assert "schedule:" in workflow
     assert "workflow_dispatch:" in workflow
     jobs = workflow.split("jobs:\n", 1)[1]
-    assert len(re.findall(r"^  [a-zA-Z0-9_-]+:\s*$", jobs, re.MULTILINE)) == 1
+    assert re.findall(r"^  ([a-zA-Z0-9_-]+):\s*$", jobs, re.MULTILINE) == ["required", "parity"]
     assert "jobs:\n  required:" in workflow
     assert "github.actor" not in workflow.lower()
     assert "dependabot" not in workflow.lower()
     assert "fallback-command" not in workflow
     assert "if:" not in workflow.lower()
+    assert "continue-on-error" not in workflow
 
     for fragment in (
         "language: python",
@@ -144,3 +145,20 @@ def test_the_lane_ci_runs_keeps_the_real_broker_proofs_alive() -> None:
     assert "scripts/test-admission-integration.sh" in recipe
     lane = (ROOT / "scripts/test-admission-integration.sh").read_text()
     assert "tests/integration/test_requeue_pacing_rabbitmq.py" in lane
+
+
+def test_parity_runs_in_ci_as_its_own_job_with_nothing_skipped() -> None:
+    """The parity lane rotted unseen while it was opt-in; CI now runs it on every PR and push to main."""
+    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    job = workflow.split("\n  parity:\n", 1)[1]
+    assert "run: just test-parity" in job
+    assert "continue-on-error" not in workflow
+    assert re.search(r"on:\s*\n  pull_request:\s*\n  push:\s*\n    branches: \[main\]", workflow)
+    # Every action is a full commit SHA, and the images and enricher revision stay pinned in the script.
+    assert all(re.fullmatch(r"[0-9a-f]{40}", ref) for ref in re.findall(r"uses: actions/[\w-]+@(\S+)", job))
+    script = (ROOT / "scripts" / "test-parity.sh").read_text()
+    assert re.search(r"postgres:19-alpine@sha256:[0-9a-f]{64}", script)
+    assert re.search(r"neo4j:2026-community@sha256:[0-9a-f]{64}", script)
+    assert re.search(r"PARITY_ENRICHER_REVISION:-[0-9a-f]{40}\}", script)
+    for skipper in ("--deselect", "xfail", "--reruns", "-k "):
+        assert skipper not in script

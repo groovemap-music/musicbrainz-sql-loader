@@ -32,3 +32,22 @@ jobs:
       upload-codecov: true
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  parity:
+    # Cross-store parity (docs/store-parity.md): its own job because it starts a second
+    # engine, and a parity failure fails CI. Every image and the enricher revision are
+    # pinned inside scripts/test-parity.sh, so this job adds no floating reference.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up pinned repository tools
+        uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
+        with:
+          install: true
+          cache: true
+
+      - name: Run the cross-store parity lane
+        run: just test-parity
