@@ -175,8 +175,8 @@ database instead.
 `just test-parity` is the one lane that needs a second engine. It feeds the same fixture
 events to this loader's PostgreSQL and to a pinned `musicbrainz-graph-enricher`'s Neo4j,
 then compares the two graphs per edge label against a registry of the differences that
-remain and why. It starts and removes both containers itself, and is outside `just check`
-and outside CI. See [Cross-store parity with the graph enricher](docs/store-parity.md).
+remain and why. It starts and removes both containers itself, and is outside `just check`;
+CI runs it as its own `parity` job on every pull request and push to `main`. See [Cross-store parity with the graph enricher](docs/store-parity.md).
 
 `just test-admission-integration` is the other opt-in lane. It starts disposable RabbitMQ and
 PostgreSQL containers itself and checks that shared write admission stays bounded across
