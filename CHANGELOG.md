@@ -3,6 +3,20 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.9.0 (2026-12-06)
+
+### Release notes
+
+The loader now re-opens a MusicBrainz seen list whose registry row is gone at startup and every `SEEN_LIST_CHECK_INTERVAL` seconds (default 300) in `shadow` and `seen` mode, instead of waiting for the purge's own restart at the next `extraction_complete`. `loader_seen` is unlogged, so a PostgreSQL crash recovery, immediate shutdown, restore or major upgrade empties the registry. Before this, the reload after such a reset could never be proven intact. That is what happened on lux after the 2026-11-30 PostgreSQL 19 upgrade. The re-opened list is stamped with the database's `now()`, so an extraction already running still finds it not intact: the guard is unchanged. The shadow comparison and the not-intact veto log now carry `opened_at`, where null means the registry row is gone. `SEEN_LIST_CHECK_INTERVAL` must be a positive number of seconds, any other value fails startup, and `touch` mode does not use it. No schema change is needed.
+
+### Feat
+
+- **seen-lists**: re-open lists whose registry row a PostgreSQL reset took
+
+### Fix
+
+- **shutdown**: keep the signal handler free of I/O
+
 ## v0.8.1 (2026-12-01)
 
 ### Release notes
