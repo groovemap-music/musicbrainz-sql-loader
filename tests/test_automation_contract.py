@@ -5,8 +5,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).parent.parent
-AUTOMATION_CI_REVISION = "9c0473aa7042f4cd78939d4a4e8254af879c501d"
-AUTOMATION_RELEASE_REVISION = "d55ef787d397054b781473162aa6d475a9f376d9"
+AUTOMATION_CI_REVISION = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
+AUTOMATION_RELEASE_REVISION = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
 PYTHON_LIBRARIES_REVISION = "c440b6f8c23850ab20eb2851d4603cb63a58ce91"
 
 
@@ -162,3 +162,14 @@ def test_parity_runs_in_ci_as_its_own_job_with_nothing_skipped() -> None:
     assert re.search(r"PARITY_ENRICHER_REVISION:-[0-9a-f]{40}\}", script)
     for skipper in ("--deselect", "xfail", "--reruns", "-k "):
         assert skipper not in script
+
+
+def test_publication_hygiene_runs_the_fetched_pinned_recipe() -> None:
+    """Setup fetches the script at the reusable-ci.yml pin; check runs it offline, with no vendored copy."""
+    justfile = (ROOT / "Justfile").read_text()
+    setup = justfile.split("\nsetup:\n", 1)[1].split("\n\n", 1)[0]
+    source_check = [line for line in justfile.splitlines() if line.startswith("source-check:")]
+    assert "just hygiene --fetch" in setup
+    assert source_check == ['source-check: format-check lint contract-check (hygiene "--base" "origin/main")']
+    assert "hygiene *args:\n" in justfile
+    assert not (ROOT / "scripts" / "publication-hygiene.py").exists()

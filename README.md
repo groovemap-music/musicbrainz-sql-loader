@@ -198,6 +198,7 @@ operator-facing recipe surface is:
 | `just test-parity` | Compare this loader's edges with the graph enricher's, in disposable PostgreSQL and Neo4j. |
 | `just bench-write` | Measure write throughput and storage against disposable PostgreSQL; see [the benchmark guide](docs/write-benchmark.md). |
 | `just secret-scan` | Scan Git history and the working tree with Gitleaks. |
+| `just hygiene --base origin/main` | Run CI's publication-hygiene scan (committed bytecode and local home paths) on the worktree and unpushed commits. `just setup` fetches the script it runs, at the commit `reusable-ci.yml` is pinned to; see [Publication hygiene](docs/release-compliance.md#publication-hygiene). |
 | `just build` | Build the wheel and source distribution. |
 | `just install-check` | Build, then verify the wheel in an isolated environment. |
 | `just license-check` | Verify package metadata and dependency licenses. |
