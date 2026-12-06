@@ -3,7 +3,7 @@
 The repository gate is credential-free and does not contact a deployment. `just check`
 verifies formatting, linting, types, tests and coverage, promoted catalog and schema
 contracts, immutable automation, package construction and installation, MIT metadata,
-complete Git and worktree secret scans, and version consistency. `just audit` adds the
+complete Git and worktree secret scans, publication hygiene, and version consistency. `just audit` adds the
 current network-backed Python vulnerability audit.
 
 `just image` builds the repository-named `musicbrainz-sql-loader:local` image, checks the
@@ -36,3 +36,13 @@ Publication remains a separate infrastructure decision. Complete reachable-histo
 secret scans, a clean reviewed commit, successful hosted CI, and explicit operator approval
 are required before any visibility change. Tags, packages, and container publication require
 their own approval.
+
+## Publication hygiene
+
+`just hygiene` is a repository extension: the recipe from automation's
+[Run publication hygiene locally](https://github.com/groovemap-music/automation/blob/main/docs/interfaces.md#run-publication-hygiene-locally),
+copied unchanged. It runs the scanner CI runs, at the commit `.github/workflows/ci.yml` pins
+`reusable-ci.yml` to. `just setup` fetches that script (`just hygiene --fetch`) into the Git
+directory; `just check` runs it offline over the worktree and every commit not on `origin/main`
+(`just hygiene --base origin/main`). After a pin change, run `just setup` again; until then the
+recipe exits 2.
