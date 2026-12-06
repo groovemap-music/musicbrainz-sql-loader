@@ -31,6 +31,8 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any, Final
 
+from psycopg import sql
+
 
 SEEN_LIST_LOADER: Final = "musicbrainz"
 
@@ -164,3 +166,80 @@ EXTERNAL_LINK_SEEN_APPEND: Final = (
     "SELECT loader_seen.hash_key(musicbrainz.external_link_key(k.mbid, k.entity_type, k.service_name, k.url)) "
     "FROM unnest(%s::uuid[], %s::text[], %s::text[], %s::text[]) AS k(mbid, entity_type, service_name, url)"
 )
+
+
+# ── The keeper: re-open a list whose registry row a PostgreSQL reset took ────
+#
+# The lists and `loader_seen.lists` are unlogged, so crash recovery, an immediate shutdown, a
+# restore or a botched major upgrade (lux, 2026-11-30) empties them together, and a list with no
+# registry row is never intact. Only the purge's own restart re-opened such a list, at the next
+# extraction_complete, after the next extraction had begun, so that whole reload could never be
+# intact. Re-opened within one interval instead, the list is intact for every extraction that
+# begins more than the clock margin after it.
+#
+# Unlike the Discogs loader, this one needs no in-process record of its re-opens. `StaleChildRowPurge`
+# asks `loader_seen.intact` for every decision and never infers that an earlier delivery already
+# settled an extraction from the database alone (`is_settled` is its own state), so a list
+# re-opened while the extraction was still running, stamped after it began, still vetoes.
+DEFAULT_KEEPER_INTERVAL_S: Final = 300.0
+# A re-open TRUNCATEs the list, which waits for the batch transactions appending to it. Give up
+# quickly and try again next interval rather than queue every later append behind the lock.
+KEEPER_LOCK_TIMEOUT: Final = "5s"
+
+_REGISTERED = "SELECT data_type FROM loader_seen.lists WHERE loader = %s"
+_OPENED_AT = "SELECT opened_at FROM loader_seen.lists WHERE loader = %s AND data_type = %s"
+
+
+def parse_keeper_interval(raw: str | None) -> float:
+    """Return ``SEEN_LIST_CHECK_INTERVAL`` in seconds, the default when unset; it must be positive."""
+    if raw is None or not raw.strip():
+        return DEFAULT_KEEPER_INTERVAL_S
+    try:
+        interval = float(raw)
+    except ValueError:
+        interval = 0.0
+    if not interval > 0.0 or interval == float("inf"):
+        raise ValueError(f"SEEN_LIST_CHECK_INTERVAL must be a positive number of seconds, got {raw!r}")
+    return interval
+
+
+async def reopen_lost_lists(connection_pool: Any, logger: Any) -> list[str]:
+    """Re-open every list whose registry row is gone, each in its own transaction. Returns their data types.
+
+    A list with no registry row is never intact (`loader_seen.intact` reads only that row), so
+    `loader_seen.start` here loses nothing a purge could have trusted. It stamps the row with the
+    database's `now()`: an extraction already running began before that and still refuses, as
+    the guard requires, while the next extraction finds the list intact. A failure is logged and
+    left for the next interval.
+    """
+    reopened: list[str] = []
+    async with connection_pool.connection() as conn:
+        await conn.set_autocommit(False)
+        async with conn.transaction(), conn.cursor() as cursor:
+            await cursor.execute(_REGISTERED, (SEEN_LIST_LOADER,))
+            registered = {str(row[0]) for row in await cursor.fetchall()}
+        for data_type in SEEN_LIST_DATA_TYPES.values():
+            if data_type in registered:
+                continue
+            try:
+                async with conn.transaction(), conn.cursor() as cursor:
+                    await cursor.execute(  # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+                        sql.SQL("SET LOCAL lock_timeout = {value}").format(value=sql.Literal(KEEPER_LOCK_TIMEOUT))
+                    )
+                    await cursor.execute("SELECT loader_seen.start(%s, %s)", (SEEN_LIST_LOADER, data_type))
+                    await cursor.execute(_OPENED_AT, (SEEN_LIST_LOADER, data_type))
+                    row = await cursor.fetchone()
+            except Exception as error:
+                logger.error("❌ Could not re-open a seen list that lost its registry row", data_type=data_type, error_type=type(error).__name__)
+                continue
+            opened_at = row[0] if row else None
+            reopened.append(data_type)
+            logger.warning(
+                "⚠️ Re-opened a seen list that had lost its registry row (PostgreSQL reset its unlogged "
+                "relations: crash recovery, an immediate shutdown, a restore or an upgrade). An extraction "
+                "already running still cannot purge from it; the next one will find it intact.",
+                data_type=data_type,
+                seen_list=seen_list_relation(data_type),
+                opened_at=opened_at.isoformat() if opened_at else None,
+            )
+    return reopened

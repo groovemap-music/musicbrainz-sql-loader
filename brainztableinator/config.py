@@ -11,7 +11,7 @@ from common.config import (
     resolve_postgres_pool_sizes,
 )
 
-from brainztableinator._seen_lists import DEFAULT_RELOAD_MODE, ReloadMode, parse_reload_mode
+from brainztableinator._seen_lists import DEFAULT_KEEPER_INTERVAL_S, DEFAULT_RELOAD_MODE, ReloadMode, parse_keeper_interval, parse_reload_mode
 
 
 DEFAULT_HEALTH_PORT = 8002
@@ -47,6 +47,8 @@ class MusicBrainzSQLLoaderConfig:
     # The startup probe narrows it to `touch` while the schema has no `loader_seen` lists. See
     # `_seen_lists` and docs/configuration.md.
     reload_mode: ReloadMode = DEFAULT_RELOAD_MODE
+    # Seconds between the loader's checks for a seen list whose registry row a PostgreSQL reset took.
+    seen_list_check_interval: float = DEFAULT_KEEPER_INTERVAL_S
 
     @classmethod
     def from_env(cls) -> MusicBrainzSQLLoaderConfig:
@@ -72,6 +74,7 @@ class MusicBrainzSQLLoaderConfig:
             raise ValueError(f"Missing required environment variables: {', '.join(missing_vars)}")
         health_port = _resolve_health_port()
         reload_mode = parse_reload_mode(getenv("RELOAD_MODE"))
+        seen_list_check_interval = parse_keeper_interval(getenv("SEEN_LIST_CHECK_INTERVAL"))
         pool_min, pool_max = resolve_postgres_pool_sizes(default_min=2, default_max=12)
         return cls(
             amqp_connection=_build_amqp_url(),
@@ -83,6 +86,7 @@ class MusicBrainzSQLLoaderConfig:
             postgres_pool_max_size=pool_max,
             health_port=health_port,
             reload_mode=reload_mode,
+            seen_list_check_interval=seen_list_check_interval,
         )
 
 

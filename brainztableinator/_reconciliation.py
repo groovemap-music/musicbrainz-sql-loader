@@ -523,11 +523,15 @@ class StaleChildRowPurge:
                 lost = await self._lists_not_intact(cursor, boundary)
                 if lost:
                     self._lost_lists = lost
+                    statuses = {table: await self._list_status(cursor, table, boundary) for _schema, table in self._tables}
                     self._logger.error(
                         f"🛡️ Skipping MusicBrainz delete-reconciliation — seen lists not intact for this extraction: {', '.join(lost)} "
                         "(emptied by a crash, or started after the extraction began); vetoed like a dead letter",
                         lost=list(lost),
                         boundary=boundary.isoformat() if boundary else None,
+                        # When each list was last started, null when its registry row is gone. `intact`
+                        # needs it at least the clock margin before the boundary.
+                        opened_at={table: status.get("opened_at") for table, status in statuses.items()},
                     )
                     await self._start_lists(cursor)
                     return

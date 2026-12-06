@@ -14,27 +14,34 @@ What they prove, with nothing stubbed below the processor:
   and the touch purge still runs;
 * a seen purge deletes exactly the rows the extraction stopped sending, and restarts both lists;
 * every failure purges nothing: a crash that empties the lists, a list started after the
-  extraction began, and an intact list that is missing most keys (the delete-fraction cap).
+  extraction began, and an intact list that is missing most keys (the delete-fraction cap);
+* a registry lost to a real crash BETWEEN reloads (lux, 2026-11-30) costs the next, uninterrupted
+  reload its proof unless the keeper re-opens the lists first, and re-opening them never makes the
+  extraction already running intact (gm-musicbrainz-sql-loader-uwy4).
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import os
 import uuid
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
+import psycopg
 import pytest
 import pytest_asyncio
 from common import AsyncPostgreSQLPool, WriteAdmission
 from groovemap_schema.postgres import create_postgres_schema
+from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
 
 from brainztableinator._persistence import PostgreSQLMusicBrainzWriter
 from brainztableinator._reconciliation import StaleChildRowPurge
 from brainztableinator._record_processing import MusicBrainzRecordProcessor
-from brainztableinator._seen_lists import ReloadMode, missing_seen_list_objects, resolve_reload_mode
+from brainztableinator._seen_lists import ReloadMode, missing_seen_list_objects, reopen_lost_lists, resolve_reload_mode
 
 
 if TYPE_CHECKING:
@@ -88,9 +95,15 @@ async def pool() -> AsyncIterator[AsyncPostgreSQLPool]:
             pytest.skip(f"the schema under test has no reload seen lists ({missing[0]} and {len(missing) - 1} more are missing)")
         await _truncate(built)
         yield built
-        await _truncate(built)
     finally:
         await built.close()
+        # A fresh pool: the crash tests close the one above, and the server it connected to restarted.
+        cleanup = AsyncPostgreSQLPool(connection_params=conninfo_to_dict(database_url), max_retries=1)
+        await cleanup.initialize()
+        try:
+            await _truncate(cleanup)
+        finally:
+            await cleanup.close()
 
 
 async def _execute(pool: AsyncPostgreSQLPool, statement: str, params: Any = None) -> list[tuple[Any, ...]]:
@@ -436,3 +449,169 @@ async def test_an_unchanged_seen_reload_writes_a_fraction_of_the_touch_reload_s_
     assert seen["rewritten"] == 0
     assert seen["dead_tuples"] == 0
     assert seen["wal_bytes"] < touch["wal_bytes"] / 10
+
+
+# ── A registry lost to a real crash ─────────────────────────────────────────
+#
+# Last in the file, after the WAL measurement: crash recovery leaves this cluster logging full page
+# images for hint bits on the next reload's pages for a while, which would charge the seen reload
+# WAL a long-running lux does not pay. pytest runs a file's tests in order.
+
+
+async def _crash() -> None:
+    """Crash the server and wait for crash recovery, which empties every unlogged relation.
+
+    SIGKILL one backend: the postmaster treats it as a crash and runs crash recovery, which resets
+    every unlogged relation, the lists and their registry, to empty. Needs a superuser.
+    """
+    dsn = os.environ["TEST_DATABASE_URL"]
+    async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as killer:
+        if not (await (await killer.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")).fetchone() or (False,))[0]:
+            pytest.skip("crashing the server needs a superuser")
+        victim = await psycopg.AsyncConnection.connect(dsn, autocommit=True)
+        pid = (await (await victim.execute("SELECT pg_backend_pid()")).fetchone() or (0,))[0]
+        with contextlib.suppress(psycopg.Error):
+            await killer.execute(sql.SQL("COPY (SELECT 1) TO PROGRAM {}").format(sql.Literal(f"kill -9 {pid}")))
+    with contextlib.suppress(psycopg.Error):
+        await victim.close()
+    for _attempt in range(60):
+        try:
+            async with await psycopg.AsyncConnection.connect(dsn) as conn:
+                await conn.execute("SELECT 1")
+            break
+        except psycopg.OperationalError:
+            await asyncio.sleep(0.5)
+
+
+async def _after_the_crash() -> AsyncPostgreSQLPool:
+    """A pool of the restarted server: the fixture's connections died with it."""
+    fresh = AsyncPostgreSQLPool(connection_params=conninfo_to_dict(os.environ["TEST_DATABASE_URL"]), max_retries=1)
+    await fresh.initialize()
+    return fresh
+
+
+async def _registered(pool: AsyncPostgreSQLPool) -> dict[str, datetime]:
+    return await _opened_at(pool)
+
+
+async def _reset_between_reloads(pool: AsyncPostgreSQLPool, *, keeper: bool) -> datetime:
+    """Settle one reload, crash, then run the next one uninterrupted. Returns that reload's start.
+
+    lux, 2026-11-30 to 2026-12-02: the November extraction settled and restarted the lists; the
+    PostgreSQL 19 upgrade incident reset the unlogged registry with them; the December extraction
+    began a day and a half later and ran without a crash. KEEPER runs the loader's re-open check
+    between the reset and the extraction, as its interval would have.
+    """
+    await _run(pool, _processor(ReloadMode.SHADOW), _import(removed=True))
+    # The previous extraction settled: its purge restarted the lists.
+    for data_type in ("relationships", "external_links"):
+        await _execute(pool, "SELECT loader_seen.start('musicbrainz', %s)", (data_type,))
+    await pool.close()
+
+    await _crash()
+    fresh = await _after_the_crash()
+    try:
+        assert await _registered(fresh) == {}
+        if keeper:
+            assert await reopen_lost_lists(fresh, MagicMock()) == ["relationships", "external_links"]
+            # A day passes. The re-open happened long before the extraction began.
+            await _execute(fresh, "UPDATE loader_seen.lists SET opened_at = opened_at - interval '1 day' WHERE loader = 'musicbrainz'")
+        for table in (*CHILD_TABLES, *ENTITY_TABLES):
+            await _execute(fresh, f"UPDATE {table} SET updated_at = NOW() - INTERVAL '30 days'")  # noqa: S608 -- module constants
+        started_at: datetime = await _scalar(fresh, "SELECT NOW() - INTERVAL '1 minute'")
+        # The next extraction, uninterrupted: the removed relationship and link are no longer sent.
+        await _run(fresh, _processor(ReloadMode.SHADOW), _import(removed=False, dump_version="20261201-001001"))
+    finally:
+        await fresh.close()
+    return started_at
+
+
+async def _shadow_comparisons(started_at: datetime) -> dict[str, dict[str, Any]]:
+    fresh = await _after_the_crash()
+    try:
+        logger = MagicMock()
+        await _latched(fresh, started_at, ReloadMode.SHADOW, logger).purge()
+    finally:
+        await fresh.close()
+    calls = [*logger.info.call_args_list, *logger.warning.call_args_list]
+    return {call.kwargs["table"]: call.kwargs for call in calls if "seen_list" in call.kwargs}
+
+
+async def test_a_registry_lost_between_reloads_costs_the_next_reload_its_proof(pool: AsyncPostgreSQLPool) -> None:
+    """The December reload on lux, reproduced: every key seen, both purges equal, and not intact."""
+    started_at = await _reset_between_reloads(pool, keeper=False)
+
+    comparisons = await _shadow_comparisons(started_at)
+
+    assert set(comparisons) == set(CHILD_TABLES)
+    for comparison in comparisons.values():
+        assert comparison["status"]["opened_at"] is None
+        assert comparison["intact"] is False
+        assert comparison["matches"] is False
+        assert comparison["refreshed_not_seen"] == 0
+        assert comparison["touch_purge"] == comparison["seen_purge"] == 1
+
+
+async def test_the_keeper_re_opens_a_registry_lost_between_reloads_so_the_next_reload_is_intact(pool: AsyncPostgreSQLPool) -> None:
+    started_at = await _reset_between_reloads(pool, keeper=True)
+
+    comparisons = await _shadow_comparisons(started_at)
+
+    assert set(comparisons) == set(CHILD_TABLES)
+    for comparison in comparisons.values():
+        assert comparison["status"]["opened_at"] is not None
+        assert comparison["intact"] is True
+        assert comparison["matches"] is True
+        assert comparison["touch_purge"] == comparison["seen_purge"] == 1
+
+
+async def _crash_during_an_extraction(pool: AsyncPostgreSQLPool, *, keeper: bool) -> tuple[datetime, StaleChildRowPurge, MagicMock]:
+    await _run(pool, _processor(ReloadMode.TOUCH), _import(removed=True))
+    started_at = await _previous_extraction(pool)
+    await _run(pool, _processor(ReloadMode.SEEN), _import(removed=False))
+    await pool.close()
+    await _crash()
+    fresh = await _after_the_crash()
+    assert await _registered(fresh) == {}
+    if keeper:
+        assert await reopen_lost_lists(fresh, MagicMock()) == ["relationships", "external_links"]
+    logger = MagicMock()
+    return started_at, _latched(fresh, started_at, ReloadMode.SEEN, logger), logger
+
+
+async def test_a_list_lost_to_a_real_crash_purges_nothing(pool: AsyncPostgreSQLPool) -> None:
+    _started_at, purge, logger = await _crash_during_an_extraction(pool, keeper=False)
+    fresh = purge._connection_pool
+    try:
+        assert await purge.purge() == {}
+
+        assert purge.lost_lists == ("loader_seen.musicbrainz_relationships", "loader_seen.musicbrainz_external_links")
+        assert await _targets(fresh) == {KEPT_TARGET, REMOVED_TARGET, ARTIST}
+        assert await _urls(fresh) == {KEPT_URL, REMOVED_URL}
+        assert logger.error.call_args.kwargs["opened_at"] == {"relationships": None, "external_links": None}
+        # The refusal restarted them, so the next extraction's lists are intact.
+        assert set(await _opened_at(fresh)) == {"relationships", "external_links"}
+    finally:
+        await fresh.close()
+
+
+async def test_an_extraction_already_running_still_refuses_after_the_keeper_re_opens_its_lists(pool: AsyncPostgreSQLPool) -> None:
+    started_at, purge, logger = await _crash_during_an_extraction(pool, keeper=True)
+    fresh = purge._connection_pool
+    try:
+        opened = await _opened_at(fresh)
+        assert set(opened) == {"relationships", "external_links"}
+        assert all(opened_at > started_at for opened_at in opened.values())
+
+        assert await purge.purge() == {}
+
+        assert purge.lost_lists == ("loader_seen.musicbrainz_relationships", "loader_seen.musicbrainz_external_links")
+        assert await _targets(fresh) == {KEPT_TARGET, REMOVED_TARGET, ARTIST}
+        assert await _urls(fresh) == {KEPT_URL, REMOVED_URL}
+        recorded = logger.error.call_args.kwargs["opened_at"]
+        assert all(recorded[table] is not None for table in ("relationships", "external_links"))
+        # A list the next extraction starts after this one settled is intact for it.
+        next_start: datetime = await _scalar(fresh, "SELECT NOW() + INTERVAL '16 minutes'")
+        assert await _scalar(fresh, "SELECT loader_seen.intact('musicbrainz', 'relationships', %s)", (next_start,)) is True
+    finally:
+        await fresh.close()
