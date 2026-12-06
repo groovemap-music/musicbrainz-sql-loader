@@ -33,6 +33,7 @@ Credentials have no defaults.
 | `IDLE_LOG_INTERVAL` | `300` | Seconds between idle status logs |
 | `STARTUP_DELAY` | `5` | Seconds to allow dependencies to start |
 | `RELOAD_MODE` | `shadow` | How a reload proves a child row is still upstream: `touch`, `shadow` or `seen` (see below); any other value fails startup |
+| `SEEN_LIST_CHECK_INTERVAL` | `300` | Seconds between the loader's checks for a seen list whose registry row is gone; see [Reload mode](#reload-mode). Must be a positive number; anything else fails startup. Unused in `touch` mode |
 
 Pool sizes are clamped so `1 <= min <= max`. Each RabbitMQ consumer's prefetch is tied to
 the maximum pool size; one shared admission budget caps actual PostgreSQL writers across
@@ -70,6 +71,19 @@ Rollout and rollback:
 In `seen` mode, a list that is not intact for the extraction (emptied by a PostgreSQL crash, or
 started after the extraction began) skips the purge, records the list in `purge_vetoed` like a
 dead letter, and restarts it. See [Purge vetoes](database-resilience.md#purge-vetoes).
+
+**Re-opening a list PostgreSQL reset.** The lists and `loader_seen.lists` are unlogged, so crash
+recovery, an immediate shutdown, a restore or a botched major upgrade empties them together, and a
+list with no registry row is never intact. At startup and every `SEEN_LIST_CHECK_INTERVAL` seconds
+(in `shadow` and `seen` mode) the loader looks for a MusicBrainz list with no registry row and calls
+`loader_seen.start` for it, logging `Re-opened a seen list that had lost its registry row` at
+warning with its new `opened_at`. That stamp is the database's `now()`, so an extraction already
+running still finds the list not intact and still refuses, while every extraction that begins more
+than the 15-minute clock margin later finds it intact. The guard itself is unchanged. Before this,
+only the purge's own restart at the next `extraction_complete` re-opened the list, after the next
+extraction had begun, so that whole reload could never be intact (lux, 2026-11-30 PostgreSQL 19
+upgrade). The shadow comparison and the not-intact veto log carry `opened_at`: null means the
+registry row is gone.
 
 To run the seen-list integration tests before the persistence pin carries `loader_seen`, install a
 database-schema checkout that does into the environment and run without syncing:

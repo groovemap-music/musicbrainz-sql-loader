@@ -55,7 +55,7 @@ from brainztableinator._purge_veto import (
 )
 from brainztableinator._reconciliation import StaleChildRowPurge, reconciliation_columns_present
 from brainztableinator._record_processing import MusicBrainzRecordProcessor
-from brainztableinator._seen_lists import resolve_reload_mode
+from brainztableinator._seen_lists import reopen_lost_lists, resolve_reload_mode
 from brainztableinator.config import MusicBrainzSQLLoaderConfig
 from brainztableinator.queue_names import (
     AMQP_EXCHANGE_TYPE,
@@ -1149,6 +1149,33 @@ async def _record_lost_seen_lists(purge: StaleChildRowPurge, data: dict[str, Any
         await record_extraction(pool, version, sorted(purge.lost_lists))
 
 
+async def keep_seen_lists() -> list[str]:
+    """Re-open every seen list whose registry row is gone, once. Never raises.
+
+    PostgreSQL empties unlogged relations, the lists and their registry alike, on crash recovery,
+    an immediate shutdown, a restore or a botched upgrade. See `_seen_lists.reopen_lost_lists`
+    for why a re-open can never make a list intact for an extraction already running.
+    """
+    purge = stale_row_purge
+    pool = connection_pool
+    admission = write_admission
+    if purge is None or pool is None or admission is None or not purge.mode.appends:
+        return []
+    try:
+        async with admission.slot():
+            return await reopen_lost_lists(pool, logger)
+    except Exception as error:
+        logger.error("❌ Could not check the seen lists' registry", error_type=type(error).__name__)
+        return []
+
+
+async def seen_list_keeper(interval: float) -> None:
+    """Run `keep_seen_lists` every INTERVAL seconds, for the process's lifetime."""
+    while not shutdown_requested:
+        await asyncio.sleep(interval)
+        await keep_seen_lists()
+
+
 async def _refresh_derived_graph(data: dict[str, Any]) -> bool:
     """Rebuild ``graph.artist_member_of`` then ``graph.vertex_degree`` for a completed extraction.
 
@@ -1649,6 +1676,9 @@ async def main() -> None:
                 stale_row_purge = StaleChildRowPurge(connection_pool, logger, admission=write_admission, mode=reload_mode)
                 # The gauge lives in this process, so a restart must not read as the problem going away.
                 await _report_purge_vetoes()
+                # A reset while this service was down is repaired now, before any extraction is
+                # consumed, rather than at the next extraction_complete.
+                await keep_seen_lists()
             else:
                 logger.warning("⚠️ Delete-reconciliation disabled — the schema has no purge_vetoed column; loading continues")
     except Exception as e:
@@ -1770,6 +1800,8 @@ async def main() -> None:
             QUEUE_CHECK_INTERVAL=QUEUE_CHECK_INTERVAL,
         )
 
+        seen_keeper_task = asyncio.create_task(seen_list_keeper(config.seen_list_check_interval))
+
         try:
             shutdown_event = asyncio.Event()
 
@@ -1792,6 +1824,10 @@ async def main() -> None:
             progress_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await progress_task
+
+            seen_keeper_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await seen_keeper_task
 
             if connection_check_task:
                 connection_check_task.cancel()

@@ -28,12 +28,15 @@ from brainztableinator._persistence import (
 from brainztableinator._reconciliation import StaleChildRowPurge
 from brainztableinator._record_processing import _stored_data
 from brainztableinator._seen_lists import (
+    DEFAULT_KEEPER_INTERVAL_S,
     DEFAULT_RELOAD_MODE,
     EXTERNAL_LINK_SEEN_APPEND,
     RELATIONSHIP_SEEN_APPEND,
     ReloadMode,
     missing_seen_list_objects,
+    parse_keeper_interval,
     parse_reload_mode,
+    reopen_lost_lists,
     resolve_reload_mode,
 )
 from brainztableinator.config import MusicBrainzSQLLoaderConfig
@@ -559,3 +562,145 @@ class TestTheServiceRecordsALostList:
 
 def test_a_purge_built_without_a_mode_is_a_touch_purge(mock_async_pool: MagicMock) -> None:
     assert StaleChildRowPurge(mock_async_pool, MagicMock()).mode is ReloadMode.TOUCH
+
+
+# ── The keeper: re-open a list whose registry row a PostgreSQL reset took ────
+
+
+class TestKeeperInterval:
+    def test_unset_or_blank_is_the_five_minute_default(self) -> None:
+        assert DEFAULT_KEEPER_INTERVAL_S == 300.0
+        assert parse_keeper_interval(None) == 300.0
+        assert parse_keeper_interval("  ") == 300.0
+
+    def test_a_positive_number_of_seconds_parses(self) -> None:
+        assert parse_keeper_interval(" 45.5 ") == 45.5
+
+    @pytest.mark.parametrize("raw", ["0", "-1", "soon", "nan", "inf"])
+    def test_anything_else_is_a_configuration_error(self, raw: str) -> None:
+        with pytest.raises(ValueError, match="SEEN_LIST_CHECK_INTERVAL"):
+            parse_keeper_interval(raw)
+
+    def test_the_configuration_reads_the_interval(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("SEEN_LIST_CHECK_INTERVAL", raising=False)
+        assert MusicBrainzSQLLoaderConfig.from_env().seen_list_check_interval == 300.0
+        monkeypatch.setenv("SEEN_LIST_CHECK_INTERVAL", "60")
+        assert MusicBrainzSQLLoaderConfig.from_env().seen_list_check_interval == 60.0
+        monkeypatch.setenv("SEEN_LIST_CHECK_INTERVAL", "0")
+        with pytest.raises(ValueError, match="SEEN_LIST_CHECK_INTERVAL"):
+            MusicBrainzSQLLoaderConfig.from_env()
+
+
+OPENED_AT = datetime(2026, 12, 6, 4, 0, tzinfo=UTC)
+
+
+class TestReopenLostLists:
+    @pytest.mark.asyncio
+    async def test_it_starts_only_the_lists_without_a_registry_row(
+        self, mock_async_pool: MagicMock, mock_connection: MagicMock, mock_cursor: MagicMock
+    ) -> None:
+        script = _ScriptedCursor(mock_cursor, mock_connection, {"opened_at FROM loader_seen.lists": (OPENED_AT,)})
+        mock_cursor.fetchall.return_value = [("relationships",)]
+        logger = MagicMock()
+
+        assert await reopen_lost_lists(mock_async_pool, logger) == ["external_links"]
+
+        assert script.matching("SELECT loader_seen.start") == [("SELECT loader_seen.start(%s, %s)", ("musicbrainz", "external_links"))]
+        assert "lock_timeout" in " ".join(script.texts())
+        assert logger.warning.call_args.kwargs["data_type"] == "external_links"
+        assert logger.warning.call_args.kwargs["opened_at"] == OPENED_AT.isoformat()
+
+    @pytest.mark.asyncio
+    async def test_it_does_nothing_when_every_list_is_registered(
+        self, mock_async_pool: MagicMock, mock_connection: MagicMock, mock_cursor: MagicMock
+    ) -> None:
+        script = _ScriptedCursor(mock_cursor, mock_connection, {})
+        mock_cursor.fetchall.return_value = [("relationships",), ("external_links",)]
+
+        assert await reopen_lost_lists(mock_async_pool, MagicMock()) == []
+
+        assert script.matching("loader_seen.start") == []
+
+    @pytest.mark.asyncio
+    async def test_a_failed_start_is_logged_and_the_other_list_is_still_tried(
+        self, mock_async_pool: MagicMock, mock_connection: MagicMock, mock_cursor: MagicMock
+    ) -> None:
+        script = _ScriptedCursor(mock_cursor, mock_connection, {"opened_at FROM loader_seen.lists": (OPENED_AT,)})
+        mock_cursor.fetchall.return_value = []
+        started: list[str] = []
+        original = mock_cursor.execute.side_effect
+
+        def fail_first(statement: Any, params: Any = None, **kwargs: Any) -> None:
+            if "loader_seen.start" in _render(statement) and not started:
+                started.append(params[1])
+                raise RuntimeError("lock timeout")
+            original(statement, params, **kwargs)
+
+        mock_cursor.execute.side_effect = fail_first
+        logger = MagicMock()
+
+        assert await reopen_lost_lists(mock_async_pool, logger) == ["external_links"]
+
+        assert started == ["relationships"]
+        assert logger.error.call_args.kwargs == {"data_type": "relationships", "error_type": "RuntimeError"}
+        assert script.matching("loader_seen.start") == [("SELECT loader_seen.start(%s, %s)", ("musicbrainz", "external_links"))]
+
+
+class TestTheServiceKeepsTheLists:
+    @pytest.mark.asyncio
+    async def test_it_reopens_through_the_admission_slot(self, monkeypatch: pytest.MonkeyPatch, mock_async_pool: MagicMock) -> None:
+        reopen = AsyncMock(return_value=["relationships"])
+        monkeypatch.setattr(service, "reopen_lost_lists", reopen)
+        monkeypatch.setattr(service, "connection_pool", mock_async_pool)
+        monkeypatch.setattr(service, "write_admission", WriteAdmission(4))
+        monkeypatch.setattr(service, "stale_row_purge", MagicMock(mode=ReloadMode.SHADOW))
+
+        assert await service.keep_seen_lists() == ["relationships"]
+
+        reopen.assert_awaited_once_with(mock_async_pool, service.logger)
+
+    @pytest.mark.asyncio
+    async def test_touch_mode_and_a_missing_purge_leave_the_lists_alone(self, monkeypatch: pytest.MonkeyPatch, mock_async_pool: MagicMock) -> None:
+        reopen = AsyncMock()
+        monkeypatch.setattr(service, "reopen_lost_lists", reopen)
+        monkeypatch.setattr(service, "connection_pool", mock_async_pool)
+        monkeypatch.setattr(service, "write_admission", WriteAdmission(4))
+
+        monkeypatch.setattr(service, "stale_row_purge", MagicMock(mode=ReloadMode.TOUCH))
+        assert await service.keep_seen_lists() == []
+        monkeypatch.setattr(service, "stale_row_purge", None)
+        assert await service.keep_seen_lists() == []
+
+        reopen.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_failure_is_logged_and_never_raised(self, monkeypatch: pytest.MonkeyPatch, mock_async_pool: MagicMock) -> None:
+        monkeypatch.setattr(service, "reopen_lost_lists", AsyncMock(side_effect=RuntimeError("down")))
+        monkeypatch.setattr(service, "connection_pool", mock_async_pool)
+        monkeypatch.setattr(service, "write_admission", WriteAdmission(4))
+        monkeypatch.setattr(service, "stale_row_purge", MagicMock(mode=ReloadMode.SEEN))
+        logger = MagicMock()
+        monkeypatch.setattr(service, "logger", logger)
+
+        assert await service.keep_seen_lists() == []
+
+        logger.error.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_the_keeper_loop_checks_each_interval_until_shutdown(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        keep = AsyncMock(return_value=[])
+        sleeps: list[float] = []
+
+        async def sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            if len(sleeps) == 2:
+                monkeypatch.setattr(service, "shutdown_requested", True)
+
+        monkeypatch.setattr(service, "keep_seen_lists", keep)
+        monkeypatch.setattr(service, "shutdown_requested", False)
+        monkeypatch.setattr(service.asyncio, "sleep", sleep)
+
+        await service.seen_list_keeper(7.0)
+
+        assert sleeps == [7.0, 7.0]
+        assert keep.await_count == 2
