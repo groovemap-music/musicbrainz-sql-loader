@@ -14,7 +14,8 @@ from groovemap_schema.postgres import create_postgres_schema
 from psycopg.conninfo import conninfo_to_dict
 
 import brainztableinator._derived_refresh as derived
-from brainztableinator._derived_refresh import derived_refresh_available, refresh_derived_relations
+from brainztableinator._derived_refresh import close_superseded_latches, derived_refresh_available, refresh_derived_relations
+from brainztableinator._purge_veto import record_extraction
 
 
 if TYPE_CHECKING:
@@ -144,3 +145,80 @@ async def test_a_concurrent_discogs_refresh_serializes_with_this_one(pool: Async
         counts = await asyncio.wait_for(task, timeout=30)
     assert counts is not None
     assert await _mb_members(pool) == 1
+
+
+async def _open_latches(pool: AsyncPostgreSQLPool) -> list[str]:
+    async with pool.connection() as conn:
+        cursor = await conn.execute(
+            "SELECT version FROM public.loader_extraction_latch WHERE loader = 'musicbrainz' AND refreshed_at IS NULL ORDER BY version"
+        )
+        return [row[0] for row in await cursor.fetchall()]
+
+
+async def test_a_legacy_latch_the_refresh_never_claimed_is_closed_by_the_next_refresh(pool: AsyncPostgreSQLPool) -> None:
+    # What the purge-veto record wrote on lux before the derived refresh existed: no generation, no job.
+    await record_extraction(pool, "20261104-001002", [])
+    await _membership(pool, present=True)
+
+    assert await refresh_derived_relations(pool, LOGGER, "20261107-001001") is not None
+
+    assert await _open_latches(pool) == []
+    # A redelivery of the closed extraction cannot claim it and move the cursor back.
+    assert await refresh_derived_relations(pool, LOGGER, "20261104-001002") is None
+    assert await _scalar(pool, "SELECT version FROM public.loader_derived_refresh_cursor WHERE loader = 'musicbrainz'") == "20261107-001001"
+
+
+async def test_a_latch_whose_job_a_newer_generation_superseded_is_closed(pool: AsyncPostgreSQLPool, monkeypatch: pytest.MonkeyPatch) -> None:
+    await _membership(pool, present=True)
+    monkeypatch.setitem(derived._REFRESH_SQL, "refresh_vertex_degree", "SELECT * FROM graph.no_such_function()")
+    with pytest.raises(Exception, match="no_such_function"):
+        await refresh_derived_relations(pool, LOGGER, "20261101")
+    monkeypatch.undo()
+
+    assert await refresh_derived_relations(pool, LOGGER, "20261201") is not None
+
+    assert (
+        await _scalar(pool, "SELECT state FROM public.loader_derived_refresh_job WHERE loader = 'musicbrainz' AND version = '20261101'")
+        == "superseded"
+    )
+    assert await _open_latches(pool) == []
+
+
+async def test_the_newest_in_progress_latch_is_never_closed(pool: AsyncPostgreSQLPool) -> None:
+    await _membership(pool, present=True)
+    # The next extraction has reached its purge, but its refresh has not run.
+    await record_extraction(pool, "20261201", [])
+    # A late refresh of the previous extraction commits first.
+    assert await refresh_derived_relations(pool, LOGGER, "20261101") is not None
+    assert await _open_latches(pool) == ["20261201"]
+
+    # And a newer one recorded after it is untouched too, by the refresh path and by the startup sweep.
+    await record_extraction(pool, "20270101", [])
+    assert await close_superseded_latches(pool, LOGGER) == []
+    assert await _open_latches(pool) == ["20261201", "20270101"]
+
+
+async def test_startup_closes_latches_behind_the_refreshed_cursor_extraction(pool: AsyncPostgreSQLPool) -> None:
+    await _membership(pool, present=True)
+    assert await refresh_derived_relations(pool, LOGGER, "20261107-001001") is not None
+    # Rows an earlier release left open behind the current extraction: legacy and created later.
+    async with pool.connection() as conn:
+        await conn.execute(
+            "INSERT INTO public.loader_extraction_latch (loader, version, created_at) VALUES ('musicbrainz', '20261104-001002', NOW() - INTERVAL '30 days')"
+        )
+
+    assert await close_superseded_latches(pool, LOGGER) == ["20261104-001002"]
+    assert await _open_latches(pool) == []
+    assert await close_superseded_latches(pool, LOGGER) == []
+
+
+async def test_startup_closes_nothing_while_the_cursor_extraction_is_unrefreshed(pool: AsyncPostgreSQLPool, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert await close_superseded_latches(pool, LOGGER) == []
+    await record_extraction(pool, "20261101", [])
+    await _membership(pool, present=True)
+    monkeypatch.setitem(derived._REFRESH_SQL, "refresh_vertex_degree", "SELECT * FROM graph.no_such_function()")
+    with pytest.raises(Exception, match="no_such_function"):
+        await refresh_derived_relations(pool, LOGGER, "20261201")
+
+    assert await close_superseded_latches(pool, LOGGER) == []
+    assert await _open_latches(pool) == ["20261101", "20261201"]

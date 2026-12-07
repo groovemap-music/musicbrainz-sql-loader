@@ -44,7 +44,7 @@ from opentelemetry.trace import SpanKind, Status, StatusCode
 from orjson import loads
 from psycopg.errors import DataError, IntegrityError, InterfaceError, OperationalError
 
-from brainztableinator._derived_refresh import derived_refresh_available, refresh_derived_relations
+from brainztableinator._derived_refresh import close_superseded_latches, derived_refresh_available, refresh_derived_relations
 from brainztableinator._persistence import PostgreSQLMusicBrainzWriter
 from brainztableinator._purge_veto import (
     consecutive_vetoes,
@@ -1665,6 +1665,13 @@ async def main() -> None:
             logger.warning("⚠️ Derived graph refresh disabled — the schema lacks the refresh job relations or functions; loading continues")
     except Exception as e:
         logger.error("❌ Derived graph refresh unavailable this run", error=str(e))
+    if derived_refresh_enabled and write_admission is not None:
+        # Latches an earlier release left open close now, not at the next dump's refresh.
+        try:
+            async with write_admission.slot():
+                await close_superseded_latches(connection_pool, logger)
+        except Exception as e:
+            logger.warning("⚠️ Could not close superseded extraction latches", error_type=type(e).__name__)
     try:
         if await reconciliation_columns_present(connection_pool, logger):
             if await purge_veto_column_present(connection_pool):

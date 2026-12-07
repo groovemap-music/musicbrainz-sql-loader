@@ -197,3 +197,83 @@ async def test_a_superseded_pass_stamps_nothing_and_does_not_requeue() -> None:
     ):
         assert await derived.refresh_derived_relations(MagicMock(), MagicMock(), "20261101") is None
     mark.assert_not_awaited()
+
+
+class _ScriptedCursor:
+    """Answer each statement with the next scripted rows, recording what ran."""
+
+    def __init__(self, answers: list[list[Any]]) -> None:
+        self.answers = answers
+        self.executed: list[tuple[str, Any]] = []
+        self.rows: list[Any] = []
+
+    async def __aenter__(self) -> _ScriptedCursor:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+    async def execute(self, sql: str, params: Any = None) -> None:
+        self.executed.append((sql, params))
+        self.rows = self.answers.pop(0) if self.answers else []
+
+    async def fetchone(self) -> Any:
+        return self.rows[0] if self.rows else None
+
+    async def fetchall(self) -> list[Any]:
+        return self.rows
+
+
+def _pool(cursor: _ScriptedCursor) -> MagicMock:
+    conn = MagicMock()
+    conn.set_autocommit = AsyncMock()
+    conn.cursor = lambda: cursor
+    conn.transaction = MagicMock(return_value=AsyncMock())
+    conn.__aenter__ = AsyncMock(return_value=conn)
+    conn.__aexit__ = AsyncMock(return_value=None)
+    pool = MagicMock()
+    pool.connection = lambda: conn
+    return pool
+
+
+def test_the_close_never_reaches_a_newer_or_later_latch() -> None:
+    sql = derived._CLOSE_SUPERSEDED
+    assert "older.refreshed_at IS NULL" in sql
+    assert "older.version < refreshed.version" in sql
+    assert "older.created_at < refreshed.created_at" in sql
+    assert "older.generation IS NULL OR older.generation < refreshed.generation" in sql
+
+
+@pytest.mark.asyncio
+async def test_the_refresh_closes_superseded_latches_after_stamping_its_own() -> None:
+    cursor = _ScriptedCursor([[(1, "20261201")], [(1,)], [], [], [], [], [("20261104-001002",)]])
+    logger = MagicMock()
+    await derived._refresh(_pool(cursor), logger, "20261201", 1, MagicMock(), 1)
+    statements = [sql for sql, _ in cursor.executed]
+    stamp = next(i for i, sql in enumerate(statements) if sql.startswith("UPDATE public.loader_extraction_latch SET refreshed_at"))
+    assert statements[stamp + 1] == derived._CLOSE_SUPERSEDED
+    assert cursor.executed[stamp + 1][1] == {"loader": "musicbrainz", "version": "20261201"}
+    logger.info.assert_any_call("🧹 Closed superseded extraction latches", version="20261201", closed=["20261104-001002"])
+
+
+@pytest.mark.asyncio
+async def test_startup_closes_nothing_without_a_cursor() -> None:
+    cursor = _ScriptedCursor([[]])
+    assert await derived.close_superseded_latches(_pool(cursor), MagicMock()) == []
+    assert len(cursor.executed) == 1
+
+
+@pytest.mark.asyncio
+async def test_startup_closes_nothing_while_the_cursor_extraction_is_unrefreshed() -> None:
+    cursor = _ScriptedCursor([[("20261201",)], [(False,)]])
+    assert await derived.close_superseded_latches(_pool(cursor), MagicMock()) == []
+    assert derived._CLOSE_SUPERSEDED not in [sql for sql, _ in cursor.executed]
+
+
+@pytest.mark.asyncio
+async def test_startup_closes_what_the_refreshed_cursor_extraction_supersedes() -> None:
+    cursor = _ScriptedCursor([[("20261205-001001",)], [(True,)], [("20261104-001002",)]])
+    logger = MagicMock()
+    assert await derived.close_superseded_latches(_pool(cursor), logger) == ["20261104-001002"]
+    assert cursor.executed[-1] == (derived._CLOSE_SUPERSEDED, {"loader": "musicbrainz", "version": "20261205-001001"})
+    logger.info.assert_called_once()

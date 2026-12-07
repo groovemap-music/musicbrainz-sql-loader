@@ -15,6 +15,16 @@ generation, a leased job), refresh (both functions, then the job completed and t
 relation as it was and the job in ``retry`` with its error, and the caller requeues the
 ``extraction_complete`` so the same pass runs again. A stamped extraction is never refreshed twice.
 
+The refresh transaction also closes every older open latch of this loader: one whose generation a
+newer extraction superseded, and one that never got a generation (written by the purge-veto record
+before a refresh claimed it, or before this module existed). Without that, nothing ever stamps them
+and a latch reader sees an extraction stuck open forever. The rebuild just committed reflects a
+newer extraction than any of them, so ``refreshed_at`` is true of each. A row is closed only when
+both its version and its ``created_at`` are older than the refreshed one, so the newest
+extraction, still collecting signals or waiting for its own refresh, is never closed.
+``close_superseded_latches`` runs the same close at startup, behind the cursor's extraction once
+that one is refreshed, so rows left by an earlier release close without waiting for a dump.
+
 The relations belong to ``groovemap-database-schema``; this module issues no DDL.
 """
 
@@ -49,6 +59,19 @@ _OWNER: Final = "musicbrainz-sql-loader"
 
 _REQUIRED_TABLES: Final = ("loader_extraction_latch", "loader_derived_refresh_cursor", "loader_derived_refresh_job")
 _REQUIRED_FUNCTIONS: Final = REFRESH_FUNCTIONS
+
+
+# The latches this loader's refreshed extraction supersedes: older by version and by creation, and
+# either never claimed or claimed by an earlier generation. The newest extraction is never older.
+_CLOSE_SUPERSEDED: Final = (
+    "UPDATE public.loader_extraction_latch AS older SET refreshed_at = NOW(), updated_at = NOW() "
+    "FROM public.loader_extraction_latch AS refreshed "
+    "WHERE refreshed.loader = %(loader)s AND refreshed.version = %(version)s "
+    "AND older.loader = refreshed.loader AND older.refreshed_at IS NULL "
+    "AND older.version < refreshed.version AND older.created_at < refreshed.created_at "
+    "AND (older.generation IS NULL OR older.generation < refreshed.generation) "
+    "RETURNING older.version"
+)
 
 
 class RefreshInProgress(RuntimeError):
@@ -170,7 +193,44 @@ async def _refresh(connection_pool: Any, logger: Any, version: str, epoch: int, 
                 "UPDATE public.loader_extraction_latch SET refreshed_at = NOW(), updated_at = NOW() WHERE loader = %s AND version = %s",
                 (LOADER, version),
             )
+            closed = await _close_superseded(cursor, version)
+    if closed:
+        logger.info("🧹 Closed superseded extraction latches", version=version, closed=closed)
     return counts
+
+
+async def _close_superseded(cursor: Any, version: str) -> list[str]:
+    """Stamp every older open latch of this loader that ``version``'s refresh supersedes."""
+    await cursor.execute(_CLOSE_SUPERSEDED, {"loader": LOADER, "version": version})
+    return sorted(str(row[0]) for row in await cursor.fetchall())
+
+
+async def close_superseded_latches(connection_pool: Any, logger: Any) -> list[str]:
+    """Close the latches the cursor's refreshed extraction supersedes; nothing while it is unrefreshed.
+
+    The cursor row is locked first, as a claim and a refresh lock it, so this cannot race either.
+
+    Returns:
+        The versions closed, oldest first.
+    """
+    async with connection_pool.connection() as conn:
+        await conn.set_autocommit(False)
+        async with conn.transaction(), conn.cursor() as cursor:
+            await cursor.execute("SELECT version FROM public.loader_derived_refresh_cursor WHERE loader = %s FOR UPDATE", (LOADER,))
+            row = await cursor.fetchone()
+            if row is None or row[0] is None:
+                return []
+            version = str(row[0])
+            await cursor.execute(
+                "SELECT refreshed_at IS NOT NULL FROM public.loader_extraction_latch WHERE loader = %s AND version = %s", (LOADER, version)
+            )
+            refreshed = await cursor.fetchone()
+            if refreshed is None or not refreshed[0]:
+                return []
+            closed = await _close_superseded(cursor, version)
+    if closed:
+        logger.info("🧹 Closed superseded extraction latches", version=version, closed=closed)
+    return closed
 
 
 async def _mark_retry(connection_pool: Any, version: str, epoch: int, token: UUID, attempt: int, error: str) -> None:
