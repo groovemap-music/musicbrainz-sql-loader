@@ -3,6 +3,20 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.9.1 (2026-12-07)
+
+### Release notes
+
+Extraction latches that a newer refresh supersedes now close. Before this, a latch the derived refresh never claimed (written by the purge-veto record before a refresh existed, or before one claimed it), or one whose job a newer generation superseded, was never stamped, so it read as an extraction stuck open forever. The refresh now closes every older open latch of this loader that is older by both version and creation time. The newest in-progress extraction is never closed. At startup the same close runs once the cursor's extraction has been refreshed, so rows an earlier release left open close on deploy without waiting for a dump. No schema change is needed.
+
+Development dependencies are updated (commitizen moves to 4.20.1), and the CI setup action moves to jdx/mise-action v5.5.0. No runtime dependency pin in `pyproject.toml` changed.
+
+This release publishes a multi-platform image index holding native `linux/amd64` and `linux/arm64` images. Operators should pin the index digest, not a per-platform digest, so both platforms resolve to the same release.
+
+### Fix
+
+- **refresh**: close extraction latches a newer refresh supersedes
+
 ## v0.9.0 (2026-12-06)
 
 ### Release notes
