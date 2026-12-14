@@ -37,6 +37,8 @@ Issues = "https://github.com/groovemap-music/musicbrainz-sql-loader/issues"
 
 [dependency-groups]
 dev = [
+    # The pinned parity reference still imports orjson; only tests need its compatibility shim.
+    "meteorjson[orjson]>=3.13.0,<4",
     "build>=1.6.1",
     "commitizen>=4.19.2",
     "cyclonedx-bom>=7.5.0",
@@ -59,7 +61,7 @@ packages = ["brainztableinator"]
 [tool.uv]
 exclude-newer = "7 days"
 # Admit only the vetted security-fix release; retain the default cooldown otherwise.
-exclude-newer-package = { meteorjson = "2026-12-10T00:00:00Z" }
+exclude-newer-package = { meteorjson = "2026-12-10T00:00:00Z", meteorjson-orjson = "2026-12-10T00:00:00Z" }
 # The schema producer's historical runtime URL is immutable; its dev dependency must resolve
 # against this loader's active tested runtime rather than force two revisions into one env.
 # An override also replaces this project's own requirement, so it lists exactly the extras the
