@@ -46,8 +46,10 @@ and exercises the real callback, bounded database activity, cancellation, redeli
 `_recover_consumers` path. It does not accept caller-supplied service URLs.
 
 `InterfaceError`, `OperationalError` (other than SQLSTATE class 54), and
-`DatabaseUnavailableError` are transient, and so is an unknown exception or a failed
-delete-reconciliation. The loader waits before every requeue, 2 s doubling to 60 s, because
+`DatabaseUnavailableError` are transient, and so is a failed delete-reconciliation. Every other
+failure (a record the shared validator rejects, an unknown exception) is a verdict on the record
+and is dead-lettered at once: it would fail the same way on every delivery, and while it was
+retried it sat in its live queue where the purge veto could not see it. The loader waits before every requeue, 2 s doubling to 60 s, because
 nothing else paces one: RabbitMQ 4.3.5 and 4.4.0 do not spend `x-delivery-limit` on
 `nack(requeue=True)`, so a nacked message comes straight back and never dead-letters. Once the
 broker's `x-acquired-count` reaches `MAX_REQUEUES` (500) the message is logged at critical level
@@ -70,8 +72,11 @@ retrying would requeue the same message indefinitely and stall its consumer. The
 ## Purge vetoes
 
 When the fourth signal latches, the delete-reconciliation is vetoed if any entity's `.dlq` holds a
-dead letter, if the broker cannot be read, if this run rejected a record, or if an earlier delivery
-of this extraction recorded a veto. So a veto survives a restart and covers dead letters the broker
+dead letter, if the broker cannot be read, if this run rejected a record, if a record that failed on
+a database outage is still being retried, or if an earlier delivery of this extraction recorded a
+veto. A retrying record has not refreshed its rows any more than a dead letter has. It vetoes from
+its first failure until it is written or dead-lettered, and only in this process's memory: a restart
+forgets it. So a veto survives a restart and covers dead letters the broker
 made itself. Every extraction that reaches this point writes one `loader = 'musicbrainz'` row to
 `loader_extraction_latch`, keyed by the signal's version, with the vetoing types in `purge_vetoed`.
 Writing it is part of the decision: if it fails, the signal is requeued.

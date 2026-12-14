@@ -95,6 +95,17 @@ queue from the broker when the fourth signal latches, and records the outcome in
 vetoes. A dead letter of any kind counts, including a dead-lettered ``extraction_complete``, so a
 run vetoes until its dead letters are replayed or cleared.
 
+A record still being retried vetoes too
+---------------------------------------
+A record that failed on a database outage is requeued, not dead-lettered, so no dead-letter
+count sees it while it waits out the backoff unacked or sits back in its live queue. It has not
+refreshed its rows either, so :meth:`StaleChildRowPurge.record_retry` marks it from the failure
+until :meth:`StaleChildRowPurge.record_resolved` clears it on success or dead-lettering, and the
+purge is vetoed while any such mark is held. Every other failure is dead-lettered at once, so
+it is the dead-letter veto that sees it. These marks are process memory and have no broker
+counterpart: a restart forgets them, and a requeued record that a restart returns to its queue
+behind its type's signal is not seen. That gap is the same direction and shape as the one below.
+
 The dead-letter veto is not scoped to an extraction
 ---------------------------------------------------
 :meth:`StaleChildRowPurge.record_dead_letter` records a data type, not a data type
@@ -328,6 +339,7 @@ class StaleChildRowPurge:
         self._boundary: datetime | None = None
         self._signals: dict[str, int | None] = {}
         self._dead_lettered: set[str] = set()
+        self._retrying: set[tuple[str, str]] = set()
         self._settled_boundary: datetime | None = None
 
     @property
@@ -360,8 +372,18 @@ class StaleChildRowPurge:
         """The data types that dead-lettered at least one delivery this run."""
         return frozenset(self._dead_lettered)
 
+    @property
+    def retrying(self) -> frozenset[str]:
+        """The data types with a record that was requeued and has not yet succeeded."""
+        return frozenset(data_type for data_type, _record_id in self._retrying)
+
+    @property
+    def vetoing(self) -> frozenset[str]:
+        """The data types that veto the purge: dead-lettered, or with a record still retrying."""
+        return self.dead_lettered | self.retrying
+
     def reset(self) -> None:
-        """Forget the boundary, the collected signals, and the dead-letter marks.
+        """Forget the boundary, the collected signals, and the dead-letter and retry marks.
 
         The settled boundary survives, deliberately: see the module docstring. A reset
         that forgot it would let a redelivered signal re-fire a settled purge.
@@ -369,6 +391,26 @@ class StaleChildRowPurge:
         self._boundary = None
         self._signals.clear()
         self._dead_lettered.clear()
+        self._retrying.clear()
+
+    def record_retry(self, data_type: str, record_id: str) -> None:
+        """Mark that a record failed and is being requeued, so it has not refreshed its rows.
+
+        Until it succeeds the record is upstream with its row and children not refreshed, just
+        like a dead letter, but it sits in its live queue, or unacked in this process waiting
+        out the requeue backoff, where no dead-letter count sees it. A purge then would delete
+        its still-current children. The mark is made before the broker is told, as
+        `record_dead_letter`'s is, so no concurrent signal can latch in the gap.
+        """
+        self._retrying.add((data_type, record_id))
+
+    def record_resolved(self, data_type: str, record_id: str) -> None:
+        """Clear a retry mark once the record succeeded or was dead-lettered.
+
+        A dead-lettered record must already carry its dead-letter mark when this is called,
+        so the veto has no gap between the two.
+        """
+        self._retrying.discard((data_type, record_id))
 
     def record_dead_letter(self, data_type: str) -> None:
         """Mark that a delivery for ``data_type`` was rejected to the dead-letter queue.
@@ -470,6 +512,10 @@ class StaleChildRowPurge:
         """
         self._settled_boundary = boundary
         self._dead_lettered.clear()
+        # A record still retrying marks itself again on its next failure, so clearing here only
+        # drops marks whose message never came back (a purged queue), which would otherwise veto
+        # every later extraction.
+        self._retrying.clear()
 
     def _veto_reason(self) -> str | None:
         """Return why the purge must not run, or ``None`` when it may."""
@@ -479,6 +525,8 @@ class StaleChildRowPurge:
             return "this extraction has already been settled"
         if self._dead_lettered:
             return f"deliveries were dead-lettered this run: {sorted(self._dead_lettered)}"
+        if self._retrying:
+            return f"records are still being retried: {sorted(self.retrying)}"
         empty = sorted(data_type for data_type, count in self._signals.items() if not count)
         if empty:
             return f"the extractor reported no records for {empty} (resumed extraction?)"

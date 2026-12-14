@@ -134,7 +134,8 @@ async def test_database_outage_waits_then_requeues_once() -> None:
 
 
 @pytest.mark.asyncio
-async def test_unknown_failure_waits_before_it_requeues() -> None:
+async def test_unknown_failure_is_dead_lettered_at_once() -> None:
+    """Only a database outage is retried: retried, a bad record hid from the purge veto."""
     delivery = StrictDelivery()
     pool = MagicMock()
     pool.connection.side_effect = RuntimeError("unexpected")
@@ -145,9 +146,9 @@ async def test_unknown_failure_waits_before_it_requeues() -> None:
         patch.object(service.outage_backoff, "wait", wait),
     ):
         result = await service.on_data_message(delivery, "artists")  # type: ignore[arg-type]
-    assert result == DeliveryResult(Settlement.REQUEUE, "transient", "RuntimeError")
-    wait.assert_awaited_once()
-    assert delivery.calls == [("nack", True)]
+    assert result == DeliveryResult(Settlement.REJECT, "deterministic", "RuntimeError")
+    wait.assert_not_awaited()
+    assert delivery.calls == [("nack", False)]
 
 
 @pytest.mark.asyncio
@@ -207,7 +208,12 @@ async def test_settlement_failure_is_visible_without_false_success_or_retry() ->
         (ProgramLimitExceeded("index row size exceeds btree maximum"), FailureKind.DETERMINISTIC),
         (DataError("data"), FailureKind.DETERMINISTIC),
         (IntegrityError("integrity"), FailureKind.DETERMINISTIC),
-        (RuntimeError("unknown"), FailureKind.TRANSIENT),
+        # Only a database that is down is worth a retry. Anything else fails the same way on every
+        # delivery, and retried it sat in its live queue where the purge veto could not see it.
+        (RuntimeError("unknown"), FailureKind.DETERMINISTIC),
+        (ValueError("identifiers_version: must be '1'"), FailureKind.DETERMINISTIC),
+        (KeyError("name"), FailureKind.DETERMINISTIC),
+        (service.ReconciliationFailed("artists"), FailureKind.TRANSIENT),
     ],
 )
 def test_local_failure_classifier_preserves_policy(error: Exception, kind: FailureKind) -> None:
@@ -215,7 +221,7 @@ def test_local_failure_classifier_preserves_policy(error: Exception, kind: Failu
     assert classifier(error) is kind
 
 
-@pytest.mark.parametrize("error", [OperationalError("operation"), RuntimeError("unknown"), service.ReconciliationFailed("artists")])
+@pytest.mark.parametrize("error", [OperationalError("operation"), service.DatabaseUnavailableError("pool"), service.ReconciliationFailed("artists")])
 def test_a_spent_budget_turns_a_transient_failure_into_a_rejection(error: Exception) -> None:
     assert service._MusicBrainzFailureClassifier("artists", service.MAX_REQUEUES)(error) is FailureKind.DETERMINISTIC
     assert service._MusicBrainzFailureClassifier("artists", service.MAX_REQUEUES - 1)(error) is FailureKind.TRANSIENT
