@@ -37,6 +37,7 @@ def started() -> Iterator[dict[str, Any]]:
         patch(f"{MODULE}.AsyncResilientRabbitMQ", return_value=manager),
         patch(f"{MODULE}.MusicBrainzSQLLoaderConfig") as config_class,
         patch(f"{MODULE}.reconciliation_columns_present", AsyncMock(return_value=False)),
+        patch(f"{MODULE}.dump_version_columns_present", AsyncMock(return_value=False)),
         patch(f"{MODULE}.shutdown_requested", False),
         patch("asyncio.sleep", AsyncMock()),
     ):

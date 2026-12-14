@@ -111,6 +111,31 @@ EXTERNAL_LINK_SEEN_INSERT = _EXTERNAL_LINK_INSERT + "DO NOTHING"
 # round trip this design avoids. Two messages for one MBID racing in separate transactions can
 # therefore record the earlier one's stored id as the later one's `before`. Each message is one
 # transaction, so the one `event_at` per transaction never collides within the idempotence key.
+#
+# **Ordering.** A message can arrive after a newer one for the same MBID: a dead letter replayed
+# once the next dump has loaded, or a redelivery that lost a race. The value comparison above
+# cannot tell older from newer, so without more it writes the older record back over the newer
+# row and dates a link change that never happened. The versioned spelling of the statement
+# closes that. `src` carries the record's `dump_version` as one more column, `updated` writes the
+# row only when that version is at least the stored one, and `inserted` stores it with a new row.
+# The version is never part of the no-op comparison, because it changes every dump for a record
+# whose content did not: an unchanged row keeps the version of the dump that last changed it,
+# and that is enough. Every dump between that one and the newest carried the same content, so a
+# late message from any of them is a no-op anyway, and one from before it is refused.
+#
+# The comparison is text under the `C` collation, so it is byte order whatever the database's
+# collation is. The record processor only hands over a version shaped `YYYYMMDD` or
+# `YYYYMMDD-HHMMSS` (`_record_processing._dump_version`), and for those byte order is dump
+# order. A message with no usable version compares as unknown, so it never replaces a versioned
+# row: it was published before the producer stamped versions, which makes it older than any row
+# that has one. A row with no version (written before the column existed, or by such a message)
+# takes any message, as every row did before.
+#
+# The guard keeps the row and the ledger right. The record processor also asks
+# `newer_stored_version` before it writes anything, so a stale message writes no relationship,
+# external link, media edge or alias either. That read takes no lock, for the same reason `old`
+# takes none; two messages of different dumps racing for one MBID in the same instant can still
+# let the older one's child rows through, but never its row or its event.
 
 
 class DuplicateMediumError(DataError):
@@ -133,17 +158,37 @@ class _EntityTable:
     columns: tuple[tuple[str, str], ...]
 
 
-def _entity_write(entity: _EntityTable) -> str:
-    """Return the no-op-skipping write of one entity row, with its link-change event."""
-    names = [name for name, _type in entity.columns]
-    compared = [name for name in names if name != "mbid"]
+# The column each entity row records its dump in. `groovemap-database-schema` owns it, as it owns
+# every DDL statement against these tables; the versioned statements are used only once
+# `dump_version_columns_present` has found it on all four.
+DUMP_VERSION_COLUMN = "dump_version"
+DUMP_VERSION_COLUMN_TYPE = "text"
+
+
+def _entity_write(entity: _EntityTable, *, versioned: bool) -> str:
+    """Return the no-op-skipping write of one entity row, with its link-change event.
+
+    The versioned spelling also stores the record's dump version and refuses to replace a row
+    written from a newer dump (see "Ordering" above).
+    """
+    columns = (*entity.columns, (DUMP_VERSION_COLUMN, "text")) if versioned else entity.columns
+    names = [name for name, _type in columns]
+    compared = [name for name, _type in entity.columns if name != "mbid"]
+    assigned = [*compared, DUMP_VERSION_COLUMN] if versioned else compared
+    ordered = (
+        f"AND (t.{DUMP_VERSION_COLUMN} IS NULL OR (src.{DUMP_VERSION_COLUMN} IS NOT NULL "
+        f'AND src.{DUMP_VERSION_COLUMN} >= t.{DUMP_VERSION_COLUMN} COLLATE "C")) '
+        if versioned
+        else ""
+    )
     link = entity.link_column
     return (
-        f"WITH src ({', '.join(names)}) AS (VALUES ({', '.join(f'%s::{type_}' for _name, type_ in entity.columns)})), "  # noqa: S608 -- module constants only
+        f"WITH src ({', '.join(names)}) AS (VALUES ({', '.join(f'%s::{type_}' for _name, type_ in columns)})), "  # noqa: S608 -- module constants only
         f"old AS (SELECT {link} FROM {entity.table} WHERE mbid = %s), "
-        f"updated AS (UPDATE {entity.table} AS t SET {', '.join(f'{name} = src.{name}' for name in compared)}, updated_at = NOW() "
+        f"updated AS (UPDATE {entity.table} AS t SET {', '.join(f'{name} = src.{name}' for name in assigned)}, updated_at = NOW() "
         f"FROM src WHERE t.mbid = src.mbid "
         f"AND ({', '.join(f't.{name}' for name in compared)}) IS DISTINCT FROM ({', '.join(f'src.{name}' for name in compared)}) "
+        f"{ordered}"
         f"RETURNING t.mbid, t.{link}), "
         f"inserted AS (INSERT INTO {entity.table} ({', '.join(names)}) SELECT {', '.join(names)} FROM src "
         f"ON CONFLICT (mbid) DO NOTHING RETURNING mbid, {link}), "
@@ -160,104 +205,167 @@ def _entity_write(entity: _EntityTable) -> str:
     )
 
 
-ARTIST_WRITE = _entity_write(
-    _EntityTable(
-        "musicbrainz.artists",
-        "artist",
-        "discogs_artist_id",
-        (
-            ("mbid", "uuid"),
-            ("name", "text"),
-            ("sort_name", "text"),
-            ("type", "text"),
-            ("gender", "text"),
-            ("begin_date", "text"),
-            ("end_date", "text"),
-            ("ended", "boolean"),
-            ("area", "text"),
-            ("begin_area", "text"),
-            ("end_area", "text"),
-            ("disambiguation", "text"),
-            ("discogs_artist_id", "bigint"),
-            ("aliases", "jsonb"),
-            ("tags", "jsonb"),
-            ("data", "jsonb"),
-            ("gm_item_id", "uuid"),
-        ),
-    )
+_ARTIST_TABLE = _EntityTable(
+    "musicbrainz.artists",
+    "artist",
+    "discogs_artist_id",
+    (
+        ("mbid", "uuid"),
+        ("name", "text"),
+        ("sort_name", "text"),
+        ("type", "text"),
+        ("gender", "text"),
+        ("begin_date", "text"),
+        ("end_date", "text"),
+        ("ended", "boolean"),
+        ("area", "text"),
+        ("begin_area", "text"),
+        ("end_area", "text"),
+        ("disambiguation", "text"),
+        ("discogs_artist_id", "bigint"),
+        ("aliases", "jsonb"),
+        ("tags", "jsonb"),
+        ("data", "jsonb"),
+        ("gm_item_id", "uuid"),
+    ),
 )
 
-LABEL_WRITE = _entity_write(
-    _EntityTable(
-        "musicbrainz.labels",
-        "label",
-        "discogs_label_id",
-        (
-            ("mbid", "uuid"),
-            ("name", "text"),
-            ("type", "text"),
-            ("label_code", "integer"),
-            ("begin_date", "text"),
-            ("end_date", "text"),
-            ("ended", "boolean"),
-            ("area", "text"),
-            ("disambiguation", "text"),
-            ("discogs_label_id", "bigint"),
-            ("data", "jsonb"),
-            ("gm_item_id", "uuid"),
-        ),
-    )
+_LABEL_TABLE = _EntityTable(
+    "musicbrainz.labels",
+    "label",
+    "discogs_label_id",
+    (
+        ("mbid", "uuid"),
+        ("name", "text"),
+        ("type", "text"),
+        ("label_code", "integer"),
+        ("begin_date", "text"),
+        ("end_date", "text"),
+        ("ended", "boolean"),
+        ("area", "text"),
+        ("disambiguation", "text"),
+        ("discogs_label_id", "bigint"),
+        ("data", "jsonb"),
+        ("gm_item_id", "uuid"),
+    ),
 )
 
-RELEASE_WRITE = _entity_write(
-    _EntityTable(
-        "musicbrainz.releases",
-        "release",
-        "discogs_release_id",
-        (
-            ("mbid", "uuid"),
-            ("name", "text"),
-            ("barcode", "text"),
-            ("status", "text"),
-            ("release_group_mbid", "uuid"),
-            ("discogs_release_id", "bigint"),
-            ("media", "jsonb"),
-            ("data", "jsonb"),
-            ("gm_item_id", "uuid"),
-        ),
-    )
+_RELEASE_TABLE = _EntityTable(
+    "musicbrainz.releases",
+    "release",
+    "discogs_release_id",
+    (
+        ("mbid", "uuid"),
+        ("name", "text"),
+        ("barcode", "text"),
+        ("status", "text"),
+        ("release_group_mbid", "uuid"),
+        ("discogs_release_id", "bigint"),
+        ("media", "jsonb"),
+        ("data", "jsonb"),
+        ("gm_item_id", "uuid"),
+    ),
 )
 
-RELEASE_GROUP_WRITE = _entity_write(
-    _EntityTable(
-        "musicbrainz.release_groups",
-        "master",
-        "discogs_master_id",
-        (
-            ("mbid", "uuid"),
-            ("name", "text"),
-            ("type", "text"),
-            ("secondary_types", "jsonb"),
-            ("first_release_date", "text"),
-            ("disambiguation", "text"),
-            ("discogs_master_id", "bigint"),
-            ("data", "jsonb"),
-            ("gm_item_id", "uuid"),
-        ),
-    )
+_RELEASE_GROUP_TABLE = _EntityTable(
+    "musicbrainz.release_groups",
+    "master",
+    "discogs_master_id",
+    (
+        ("mbid", "uuid"),
+        ("name", "text"),
+        ("type", "text"),
+        ("secondary_types", "jsonb"),
+        ("first_release_date", "text"),
+        ("disambiguation", "text"),
+        ("discogs_master_id", "bigint"),
+        ("data", "jsonb"),
+        ("gm_item_id", "uuid"),
+    ),
 )
+
+# Keyed by the record processor's entity names. Each table has two spellings of its write, as the
+# relationship upserts do: `False` for a schema whose probe found no `dump_version`, `True` once it
+# has, so the loader names no column the schema has not declared.
+ENTITY_TABLES: dict[str, _EntityTable] = {
+    "artist": _ARTIST_TABLE,
+    "label": _LABEL_TABLE,
+    "release": _RELEASE_TABLE,
+    "release-group": _RELEASE_GROUP_TABLE,
+}
+
+ARTIST_WRITES: dict[bool, str] = {versioned: _entity_write(_ARTIST_TABLE, versioned=versioned) for versioned in (False, True)}
+LABEL_WRITES: dict[bool, str] = {versioned: _entity_write(_LABEL_TABLE, versioned=versioned) for versioned in (False, True)}
+RELEASE_WRITES: dict[bool, str] = {versioned: _entity_write(_RELEASE_TABLE, versioned=versioned) for versioned in (False, True)}
+RELEASE_GROUP_WRITES: dict[bool, str] = {versioned: _entity_write(_RELEASE_GROUP_TABLE, versioned=versioned) for versioned in (False, True)}
+
+# The stored version when it is newer than the message's, and no row otherwise: the exact
+# complement of the versioned `updated` CTE's ordering test. The parameters are the MBID, then the
+# message's version twice.
+_NEWER_STORED_VERSIONS: dict[str, str] = {
+    kind: (
+        f"SELECT {DUMP_VERSION_COLUMN} FROM {entity.table} WHERE mbid = %s::uuid AND {DUMP_VERSION_COLUMN} IS NOT NULL "  # noqa: S608 -- module constants only
+        f'AND (%s::text IS NULL OR %s::text < {DUMP_VERSION_COLUMN} COLLATE "C")'
+    )
+    for kind, entity in ENTITY_TABLES.items()
+}
+
+_COLUMN_TYPE = "SELECT data_type FROM information_schema.columns WHERE table_schema = %s AND table_name = %s AND column_name = %s"
+
+
+async def dump_version_columns_present(connection_pool: Any, logger: Any) -> bool:
+    """Report whether every MusicBrainz entity table carries the `dump_version` the ordering guard keys on.
+
+    This loader issues no DDL; `groovemap-database-schema` declares the column. Until it does, and
+    this repository's pin is promoted, the probe answers `False`, the writes keep their unversioned
+    spelling, and an older message that arrives after a newer one still overwrites the row. Only a
+    `text` column is accepted: the guard compares versions as text, and another type would compare
+    differently or reject the parameter.
+    """
+    missing: list[str] = []
+    wrong_type: dict[str, str] = {}
+    async with connection_pool.connection() as conn, conn.cursor() as cursor:
+        for name in (entity.table for entity in ENTITY_TABLES.values()):
+            schema, table = name.split(".", 1)
+            await cursor.execute(_COLUMN_TYPE, (schema, table, DUMP_VERSION_COLUMN))
+            row = await cursor.fetchone()
+            if not row or not row[0]:
+                missing.append(name)
+            elif row[0] != DUMP_VERSION_COLUMN_TYPE:
+                wrong_type[name] = str(row[0])
+
+    if missing:
+        logger.warning(
+            f"⚠️ Out-of-order guard disabled — {DUMP_VERSION_COLUMN} is absent on {', '.join(missing)}; "
+            "a record older than the stored row still overwrites it, so purge rather than replay a dead letter "
+            "once a newer dump has loaded",
+            missing=missing,
+            column=DUMP_VERSION_COLUMN,
+        )
+        return False
+    if wrong_type:
+        logger.error(
+            f"🛑 Out-of-order guard disabled — {DUMP_VERSION_COLUMN} is declared "
+            f"{', '.join(f'{table} as {declared}' for table, declared in sorted(wrong_type.items()))}, not {DUMP_VERSION_COLUMN_TYPE}",
+            wrong_type=wrong_type,
+            column=DUMP_VERSION_COLUMN,
+        )
+        return False
+    return True
 
 
 class MusicBrainzWriter(Protocol):
     """Database operations required by MusicBrainz record processing."""
 
-    async def upsert_artist(self, conn: Any, values: tuple[Any, ...], source_ref: str) -> None: ...
+    async def newer_stored_version(self, conn: Any, entity: str, mbid: str, dump_version: str | None) -> str | None: ...
 
-    async def upsert_label(self, conn: Any, values: tuple[Any, ...], source_ref: str) -> None: ...
+    async def upsert_artist(self, conn: Any, values: tuple[Any, ...], source_ref: str, dump_version: str | None = None) -> None: ...
 
-    async def upsert_release(self, conn: Any, values: tuple[Any, ...], source_ref: str) -> None: ...
+    async def upsert_label(self, conn: Any, values: tuple[Any, ...], source_ref: str, dump_version: str | None = None) -> None: ...
 
-    async def upsert_release_group(self, conn: Any, values: tuple[Any, ...], source_ref: str) -> None: ...
+    async def upsert_release(self, conn: Any, values: tuple[Any, ...], source_ref: str, dump_version: str | None = None) -> None: ...
+
+    async def upsert_release_group(self, conn: Any, values: tuple[Any, ...], source_ref: str, dump_version: str | None = None) -> None: ...
 
     async def insert_relationships(self, conn: Any, rows: list[tuple[Any, ...]]) -> None: ...
 
@@ -275,7 +383,7 @@ class MusicBrainzWriter(Protocol):
 class PostgreSQLMusicBrainzWriter:
     """Execute the MusicBrainz schema's entity-specific write statements."""
 
-    def __init__(self, refresh_updated_at: bool = False, reload_mode: ReloadMode = ReloadMode.TOUCH) -> None:
+    def __init__(self, refresh_updated_at: bool = False, reload_mode: ReloadMode = ReloadMode.TOUCH, version_guard: bool = False) -> None:
         # `updated_at` on musicbrainz.relationships and musicbrainz.external_links, and the
         # `loader_seen` lists, belong to groovemap-database-schema, which owns every DDL
         # statement against them. This loader issues no DDL, so the clauses that name them are
@@ -283,6 +391,9 @@ class PostgreSQLMusicBrainzWriter:
         # against an older schema. See `_reconciliation` and `_seen_lists`.
         self._refresh_updated_at = refresh_updated_at
         self._reload_mode = reload_mode
+        # The same holds for `dump_version` on the four entity tables: the ordering guard is on
+        # only once `dump_version_columns_present` has seen the column.
+        self._version_guard = version_guard
 
     @property
     def refresh_updated_at(self) -> bool:
@@ -302,25 +413,49 @@ class PostgreSQLMusicBrainzWriter:
         """Set the mode the startup probe resolved; `touch` unless the schema carries the seen lists."""
         self._reload_mode = mode
 
-    async def upsert_artist(self, conn: Any, values: tuple[Any, ...], source_ref: str) -> None:
-        params = (*values[:13], Jsonb(values[13]), Jsonb(values[14]), Jsonb(values[15]), values[16], values[0], source_ref)
-        async with conn.cursor() as cursor:
-            await cursor.execute(ARTIST_WRITE, params)
+    @property
+    def version_guard(self) -> bool:
+        """Whether entity writes store `dump_version` and refuse a record older than the stored row."""
+        return self._version_guard
 
-    async def upsert_label(self, conn: Any, values: tuple[Any, ...], source_ref: str) -> None:
-        params = (*values[:10], Jsonb(values[10]), values[11], values[0], source_ref)
-        async with conn.cursor() as cursor:
-            await cursor.execute(LABEL_WRITE, params)
+    def set_version_guard(self, enabled: bool) -> None:
+        """Enable the ordering guard once the startup probe has found `dump_version` on every entity table."""
+        self._version_guard = enabled
 
-    async def upsert_release(self, conn: Any, values: tuple[Any, ...], source_ref: str) -> None:
-        params = (*values[:6], Jsonb(values[6]), Jsonb(values[7]), values[8], values[0], source_ref)
-        async with conn.cursor() as cursor:
-            await cursor.execute(RELEASE_WRITE, params)
+    async def newer_stored_version(self, conn: Any, entity: str, mbid: str, dump_version: str | None) -> str | None:
+        """Return the stored row's dump version when it is newer than this message's, else `None`.
 
-    async def upsert_release_group(self, conn: Any, values: tuple[Any, ...], source_ref: str) -> None:
-        params = (*values[:3], Jsonb(values[3]), *values[4:7], Jsonb(values[7]), values[8], values[0], source_ref)
+        `None` also when the guard is off, without a round trip, so the caller writes as before.
+        """
+        if not self._version_guard:
+            return None
         async with conn.cursor() as cursor:
-            await cursor.execute(RELEASE_GROUP_WRITE, params)
+            await cursor.execute(_NEWER_STORED_VERSIONS[entity], (mbid, dump_version, dump_version))
+            row = await cursor.fetchone()
+        return None if row is None else str(row[0])
+
+    async def _write_entity(self, conn: Any, writes: dict[bool, str], params: tuple[Any, ...], source_ref: str, dump_version: str | None) -> None:
+        """Execute one entity write: `src`'s values (with the version when guarded), the lookup's MBID, the `source_ref`."""
+        if self._version_guard:
+            params = (*params, dump_version)
+        async with conn.cursor() as cursor:
+            await cursor.execute(writes[self._version_guard], (*params, params[0], source_ref))
+
+    async def upsert_artist(self, conn: Any, values: tuple[Any, ...], source_ref: str, dump_version: str | None = None) -> None:
+        params = (*values[:13], Jsonb(values[13]), Jsonb(values[14]), Jsonb(values[15]), values[16])
+        await self._write_entity(conn, ARTIST_WRITES, params, source_ref, dump_version)
+
+    async def upsert_label(self, conn: Any, values: tuple[Any, ...], source_ref: str, dump_version: str | None = None) -> None:
+        params = (*values[:10], Jsonb(values[10]), values[11])
+        await self._write_entity(conn, LABEL_WRITES, params, source_ref, dump_version)
+
+    async def upsert_release(self, conn: Any, values: tuple[Any, ...], source_ref: str, dump_version: str | None = None) -> None:
+        params = (*values[:6], Jsonb(values[6]), Jsonb(values[7]), values[8])
+        await self._write_entity(conn, RELEASE_WRITES, params, source_ref, dump_version)
+
+    async def upsert_release_group(self, conn: Any, values: tuple[Any, ...], source_ref: str, dump_version: str | None = None) -> None:
+        params = (*values[:3], Jsonb(values[3]), *values[4:7], Jsonb(values[7]), values[8])
+        await self._write_entity(conn, RELEASE_GROUP_WRITES, params, source_ref, dump_version)
 
     async def insert_relationships(self, conn: Any, rows: list[tuple[Any, ...]]) -> None:
         """Write one message's relationships, then append every one of them to the seen list.
