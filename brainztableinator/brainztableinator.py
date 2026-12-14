@@ -40,8 +40,8 @@ from common import (
 )
 from common.postgres_resilient import is_permanent_operational_error
 from common.runtime_metrics import SECONDS_DURATION_BUCKETS
+from meteorjson import loads
 from opentelemetry.trace import SpanKind, Status, StatusCode
-from orjson import loads
 from psycopg.errors import DataError, IntegrityError, InterfaceError, OperationalError
 
 from brainztableinator._derived_refresh import close_superseded_latches, derived_refresh_available, refresh_derived_relations
