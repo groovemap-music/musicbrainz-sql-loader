@@ -117,13 +117,44 @@ the event is part of the upsert statement, it commits or rolls back with the row
 extra round trip. A redelivered message finds its own id already stored, so reprocessing it
 writes nothing; the table's `identity_link_events_idempotence_key` is a backstop behind that.
 
-`source_ref` is the dump version. The producer's record messages do not carry one yet, only its
-`extraction_complete` signal does, so a record is read for `dump_version` and, absent that, is
-filed under `unversioned`.
+`source_ref` is the dump version. The producer stamps `dump_version` on every record message;
+a message published before it did (one still sitting in a dead-letter queue, say) carries none
+and is filed under `unversioned`.
 
 The loader's database role needs `INSERT` on `public.identity_link_events`. The statement reads
 the stored id without a row lock, so two messages for one MBID racing in separate transactions
 can record the earlier one's id as the later one's `before`.
+
+## Out-of-order records
+
+A record can reach the loader after a newer one for the same MBID: a dead letter replayed after
+the next dump has loaded, or a redelivery. The no-op check compares values, not versions, so on
+its own it would write the older record back over the newer row, re-add the relationships and
+links the newer dump dropped, and record a link change MusicBrainz never made.
+
+The ordering guard stops that. Each entity row stores the `dump_version` of the dump that last
+changed it, and:
+
+- Before writing anything, the processor reads the stored version. If it is newer than the
+  record's, the record is acknowledged and nothing is written: not the row, its event, its
+  relationships, external links, media edges or aliases. The log line is `Skipped a record older
+  than the stored row`.
+- The upsert's `UPDATE` repeats the test, so the row and its event stay right even when that read
+  loses a race with a concurrent newer write.
+- A record with the same or a newer version is written as before. The version is not part of the
+  no-op comparison, so an unchanged reload still writes nothing and the row keeps the version of
+  its last change. Every dump since then carried the same content, so this is enough.
+- Only versions shaped `YYYYMMDD` or `YYYYMMDD-HHMMSS` order a record. They are compared as bytes
+  (`COLLATE "C"`), which for these shapes is dump order. A record with no version, or another
+  shape, never replaces a row that has one: it predates the producer stamping versions. A row
+  with no version (written before the column existed) takes any record.
+
+The column belongs to `groovemap-database-schema`, and this loader issues no DDL. At startup it
+probes `information_schema` for a `text` `dump_version` on `musicbrainz.artists`, `labels`,
+`releases` and `release_groups`. If any table lacks it, the loader logs `Out-of-order guard
+disabled` and writes as before, without naming the column. Until then, purge rather than replay a
+dead letter once a newer dump has loaded (see
+[database resilience](database-resilience.md#purge-vetoes)).
 
 ## Catalogue identifier aliases
 

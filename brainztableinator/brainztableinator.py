@@ -45,7 +45,7 @@ from orjson import loads
 from psycopg.errors import DataError, IntegrityError, InterfaceError, OperationalError
 
 from brainztableinator._derived_refresh import close_superseded_latches, derived_refresh_available, refresh_derived_relations
-from brainztableinator._persistence import PostgreSQLMusicBrainzWriter
+from brainztableinator._persistence import PostgreSQLMusicBrainzWriter, dump_version_columns_present
 from brainztableinator._purge_veto import (
     consecutive_vetoes,
     extraction_key,
@@ -1690,6 +1690,14 @@ async def main() -> None:
                 logger.warning("⚠️ Delete-reconciliation disabled — the schema has no purge_vetoed column; loading continues")
     except Exception as e:
         logger.error("❌ Delete-reconciliation unavailable this run", error=str(e))
+
+    # The ordering guard keys on `dump_version`, a column groovemap-database-schema owns, so it is
+    # probed before any consumer starts and stays off until it is there: a record older than the
+    # stored row then overwrites it as before. See `_persistence`, "Ordering".
+    try:
+        _persistence_writer.set_version_guard(await dump_version_columns_present(connection_pool, logger))
+    except Exception as e:
+        logger.error("❌ Out-of-order guard unavailable this run", error=str(e))
 
     print(STARTUP_BANNER)
 

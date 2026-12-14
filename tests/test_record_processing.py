@@ -56,6 +56,7 @@ def _writer() -> MagicMock:
         "replace_release_media_edges",
     ):
         setattr(writer, operation, AsyncMock())
+    writer.newer_stored_version = AsyncMock(return_value=None)
     return writer
 
 
@@ -93,18 +94,18 @@ async def test_record_processor_maps_an_artist_before_delegating_writes() -> Non
 
 def test_runtime_module_contains_no_entity_sql() -> None:
     runtime = (ROOT / "brainztableinator/brainztableinator.py").read_text(encoding="utf-8")
-    statements = {
-        "artists": _persistence.ARTIST_WRITE,
-        "labels": _persistence.LABEL_WRITE,
-        "releases": _persistence.RELEASE_WRITE,
-        "release_groups": _persistence.RELEASE_GROUP_WRITE,
-        "relationships": _persistence.RELATIONSHIP_SEEN_INSERT,
-        "external_links": _persistence.EXTERNAL_LINK_SEEN_INSERT,
-    }
+    statements = [
+        *(("artists", statement) for statement in _persistence.ARTIST_WRITES.values()),
+        *(("labels", statement) for statement in _persistence.LABEL_WRITES.values()),
+        *(("releases", statement) for statement in _persistence.RELEASE_WRITES.values()),
+        *(("release_groups", statement) for statement in _persistence.RELEASE_GROUP_WRITES.values()),
+        ("relationships", _persistence.RELATIONSHIP_SEEN_INSERT),
+        ("external_links", _persistence.EXTERNAL_LINK_SEEN_INSERT),
+    ]
 
     assert "INSERT INTO musicbrainz" not in runtime
     assert "UPDATE musicbrainz" not in runtime
-    for table, statement in statements.items():
+    for table, statement in statements:
         assert f"INSERT INTO musicbrainz.{table}" in statement
 
 
