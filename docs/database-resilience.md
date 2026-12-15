@@ -49,7 +49,10 @@ and exercises the real callback, bounded database activity, cancellation, redeli
 `DatabaseUnavailableError` are transient, and so is a failed delete-reconciliation. Every other
 failure (a record the shared validator rejects, an unknown exception) is a verdict on the record
 and is dead-lettered at once: it would fail the same way on every delivery, and while it was
-retried it sat in its live queue where the purge veto could not see it. The loader waits before every requeue, 2 s doubling to 60 s, because
+retried it sat in its live queue where the purge veto could not see it. A message the loader can
+tell is unwritable before it takes a connection is rejected by name, and logged as such: a body that
+is not a JSON object (`[]`, `null`, a string), a record without a UUID `id`, and a record whose
+`relations` or `external_links` is not an array of objects (`null` included). The loader waits before every requeue, 2 s doubling to 60 s, because
 nothing else paces one: RabbitMQ 4.3.5 and 4.4.0 do not spend `x-delivery-limit` on
 `nack(requeue=True)`, so a nacked message comes straight back and never dead-letters. Once the
 broker's `x-acquired-count` reaches `MAX_REQUEUES` (500) the message is logged at critical level

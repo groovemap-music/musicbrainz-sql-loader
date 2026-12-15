@@ -107,6 +107,95 @@ async def test_invalid_input_is_rejected_once(body: bytes) -> None:
     assert delivery.calls == [("nack", False)]
 
 
+_POISON_ID = "550e8400-e29b-41d4-a716-446655440000"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "logged"),
+    [
+        pytest.param(b"[]", {"body_type": "array"}, id="array"),
+        pytest.param(b"null", {"body_type": "null"}, id="null"),
+        pytest.param(b'"artist"', {"body_type": "string"}, id="string"),
+        pytest.param(b"7", {"body_type": "number"}, id="number"),
+        pytest.param(b"true", {"body_type": "boolean"}, id="boolean"),
+        pytest.param(
+            f'{{"id":"{_POISON_ID}","relations":"oops"}}'.encode(),
+            {"error": "relations: must be an array of objects, not string"},
+            id="relations-string",
+        ),
+        pytest.param(
+            f'{{"id":"{_POISON_ID}","relations":[null]}}'.encode(),
+            {"error": "relations[0]: must be an object, not null"},
+            id="relations-null-entry",
+        ),
+        pytest.param(
+            f'{{"id":"{_POISON_ID}","relations":null}}'.encode(),
+            {"error": "relations: must be an array of objects, not null"},
+            id="relations-null",
+        ),
+        pytest.param(
+            f'{{"id":"{_POISON_ID}","external_links":{{"url":"https://example.com"}}}}'.encode(),
+            {"error": "external_links: must be an array of objects, not object"},
+            id="external-links-object",
+        ),
+        pytest.param(
+            f'{{"id":"{_POISON_ID}","external_links":[{{"url":"https://example.com","service":"homepage"}},"x"]}}'.encode(),
+            {"error": "external_links[1]: must be an object, not string"},
+            id="external-links-string-entry",
+        ),
+    ],
+)
+async def test_a_record_that_can_never_be_written_is_dead_lettered_at_once(body: bytes, logged: dict[str, str]) -> None:
+    """F4: these looped for 500 requeues, logged as a database outage, holding a delivery slot.
+
+    Each is rejected by name before a connection or write slot is taken, the purge is told before
+    the broker, and nothing waits out a backoff meant for an outage.
+    """
+    delivery = StrictDelivery(body)
+    pool, _ = _pool()
+    processor = AsyncMock()
+    wait = AsyncMock()
+    purge = MagicMock()
+    with (
+        patch.object(service, "shutdown_requested", False),
+        patch.object(service, "connection_pool", pool),
+        patch.dict(service.PROCESSORS, {"artists": processor}),
+        patch.object(service, "stale_row_purge", purge),
+        patch.object(service.outage_backoff, "wait", wait),
+        patch.object(service, "logger") as logger,
+    ):
+        result = await service.on_data_message(delivery, "artists")  # type: ignore[arg-type]
+
+    assert result == DeliveryResult(Settlement.REJECT, "failed", "ValidationError")
+    assert delivery.calls == [("nack", False)]
+    wait.assert_not_awaited()
+    pool.connection.assert_not_called()
+    processor.assert_not_awaited()
+    purge.record_dead_letter.assert_called_with("artists")
+    purge.record_retry.assert_not_called()
+    assert any(logged.items() <= call.kwargs.items() for call in logger.error.call_args_list), logger.error.call_args_list
+
+
+@pytest.mark.asyncio
+async def test_well_formed_child_rows_reach_the_write() -> None:
+    """The shape check refuses only what cannot be written: empty and absent lists pass."""
+    body = f'{{"id":"{_POISON_ID}","relations":[],"external_links":[{{"url":"https://example.com","service":"homepage"}}]}}'.encode()
+    delivery = StrictDelivery(body)
+    pool, _ = _pool()
+    processor = AsyncMock()
+    with (
+        patch.object(service, "shutdown_requested", False),
+        patch.object(service, "connection_pool", pool),
+        patch.dict(service.PROCESSORS, {"artists": processor}),
+        patch.object(service, "message_counts", {"artists": 0}),
+        patch.object(service, "last_message_time", {"artists": 0.0}),
+    ):
+        result = await service.on_data_message(delivery, "artists")  # type: ignore[arg-type]
+    assert result == DeliveryResult(Settlement.ACK, "processed")
+    processor.assert_awaited_once()
+
+
 @pytest.mark.asyncio
 async def test_unknown_entity_is_rejected_once() -> None:
     delivery = StrictDelivery()
