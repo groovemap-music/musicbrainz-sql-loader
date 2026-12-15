@@ -799,18 +799,18 @@ class _RecordingPurge:
 
 
 def _extraction_complete_message() -> MagicMock:
-    import orjson
+    import meteorjson
 
     message = MagicMock()
-    message.body = orjson.dumps(_signal())
+    message.body = meteorjson.dumps(_signal())
     return message
 
 
 def _settleable_extraction_delivery() -> AsyncMock:
-    import orjson
+    import meteorjson
 
     message = AsyncMock()
-    message.body = orjson.dumps(_signal())
+    message.body = meteorjson.dumps(_signal())
     message.headers = {}
     message.ack = AsyncMock()
     message.nack = AsyncMock()
