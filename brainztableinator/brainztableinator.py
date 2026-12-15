@@ -42,6 +42,7 @@ from common.postgres_resilient import is_permanent_operational_error
 from common.runtime_metrics import SECONDS_DURATION_BUCKETS
 from opentelemetry.trace import SpanKind, Status, StatusCode
 from orjson import loads
+from psycopg import IsolationLevel
 from psycopg.errors import InterfaceError, OperationalError
 
 from brainztableinator._derived_refresh import close_superseded_latches, derived_refresh_available, refresh_derived_relations
@@ -1426,6 +1427,10 @@ async def _handle_data_message(
 
     async with admission.slot(), connection_pool.connection() as conn:
         await conn.set_autocommit(False)
+        # Stated rather than inherited from the server's `default_transaction_isolation`: each
+        # message's first statement waits on its MBID's record lock, and only READ COMMITTED gives
+        # the statements after the wait a snapshot that sees what the message it waited on wrote.
+        await conn.set_isolation_level(IsolationLevel.READ_COMMITTED)
         async with conn.transaction():
             await processor(conn, data)
 

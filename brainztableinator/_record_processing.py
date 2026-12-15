@@ -393,14 +393,20 @@ class MusicBrainzRecordProcessor:
             self._observer.record(canonical_entity_type, len(rows), time.perf_counter() - started, "processed")
             self._observer.set_outcome(span, "processed")
 
-    async def _is_stale(self, conn: Any, entity: str, mbid: str, dump_version: str | None) -> bool:
-        """Report whether a newer dump already wrote this row, so this record must write nothing.
+    async def _lock_and_check_stale(self, conn: Any, entity: str, mbid: str, dump_version: str | None) -> bool:
+        """Take the record lock, then report whether a newer dump already wrote this row.
+
+        The lock is the first statement of every message, so another message for the same MBID
+        that is still in flight finishes first, and everything this one reads afterwards
+        (the stored version here, the aliases, the stored Discogs id the identity ledger
+        compares against) is what that one committed. See `_persistence`, `lock_record`.
 
         A record older than the stored row is acknowledged without a write: not the row, whose
         upsert refuses it anyway, and not its relationships, external links, media edges or
         aliases, which would otherwise bring back what the newer dump dropped and refresh the
         `updated_at` the stale-row purge reads. See `_persistence`, "Ordering".
         """
+        await self._writer.lock_record(conn, mbid)
         stored = await self._writer.newer_stored_version(conn, entity, mbid, dump_version)
         if stored is None:
             return False
@@ -443,7 +449,7 @@ class MusicBrainzRecordProcessor:
     async def process_artist(self, conn: Any, record: dict[str, Any]) -> None:
         mbid = record.get("mbid", record.get("id", ""))
         dump_version = _dump_version(record)
-        if await self._is_stale(conn, "artist", mbid, dump_version):
+        if await self._lock_and_check_stale(conn, "artist", mbid, dump_version):
             return
         life_span = _life_span(record)
         gm_item_id = await self._native_id(conn, "artist", mbid, record.get("discogs_artist_id"))
@@ -478,7 +484,7 @@ class MusicBrainzRecordProcessor:
     async def process_label(self, conn: Any, record: dict[str, Any]) -> None:
         mbid = record.get("mbid", record.get("id", ""))
         dump_version = _dump_version(record)
-        if await self._is_stale(conn, "label", mbid, dump_version):
+        if await self._lock_and_check_stale(conn, "label", mbid, dump_version):
             return
         life_span = _life_span(record)
         gm_item_id = await self._native_id(conn, "label", mbid, record.get("discogs_label_id"))
@@ -609,10 +615,11 @@ class MusicBrainzRecordProcessor:
     async def process_release(self, conn: Any, record: dict[str, Any]) -> None:
         mbid = record.get("mbid", record.get("id", ""))
         dump_version = _dump_version(record)
-        if await self._is_stale(conn, "release", mbid, dump_version):
+        if await self._lock_and_check_stale(conn, "release", mbid, dump_version):
             return
-        # First write of the transaction: concurrent releases that resolve to one Discogs
-        # release take the same lock before touching any row, so they serialize without a cycle.
+        # First write of the transaction, and the only lock taken after the record lock:
+        # concurrent releases that resolve to one Discogs release take the same lock before
+        # touching any row, and always in that order, so they serialize without a cycle.
         if record.get("discogs_release_id") is not None:
             await self._writer.lock_release_media(conn, str(record["discogs_release_id"]), MEDIA_SOURCE)
         gm_item_id = await self._native_id(conn, "release", mbid, record.get("discogs_release_id"))
@@ -646,7 +653,7 @@ class MusicBrainzRecordProcessor:
     async def process_release_group(self, conn: Any, record: dict[str, Any]) -> None:
         mbid = record.get("mbid", record.get("id", ""))
         dump_version = _dump_version(record)
-        if await self._is_stale(conn, "release-group", mbid, dump_version):
+        if await self._lock_and_check_stale(conn, "release-group", mbid, dump_version):
             return
         gm_item_id = await self._native_id(conn, RELEASE_GROUP_ENTITY_KIND, mbid, record.get("discogs_master_id"))
         async with conn.pipeline():

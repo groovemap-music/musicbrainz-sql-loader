@@ -679,6 +679,9 @@ class _FlushableConnection:
     async def set_autocommit(self, value: bool) -> None:  # noqa: ARG002 - psycopg signature
         return None
 
+    async def set_isolation_level(self, value: Any) -> None:  # noqa: ARG002 - psycopg signature
+        return None
+
     def transaction(self) -> Any:
         return _null_async_context(None)
 
