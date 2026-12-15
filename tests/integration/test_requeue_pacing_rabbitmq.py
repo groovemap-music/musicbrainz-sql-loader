@@ -21,6 +21,7 @@ import psycopg
 import pytest
 import pytest_asyncio
 from common import AsyncPostgreSQLPool, WriteAdmission
+from common.identifiers import IdentifierValidationError
 from groovemap_schema.postgres import create_postgres_schema
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
@@ -250,14 +251,63 @@ async def test_a_short_outage_loses_no_signal_and_the_deletes_reconcile(stack: S
     assert await stack.dead_letter_reason() is None
 
 
-async def test_an_unknown_exception_is_paced(stack: Stack) -> None:
+async def test_an_unknown_exception_is_dead_lettered_at_once(stack: Stack) -> None:
+    """Not a database failure, so it fails the same way every time: retried, it hid from the veto."""
+
     async def boom(_connection: Any, _data: dict[str, Any]) -> None:
         raise RuntimeError("not a database failure")
 
     with patch.dict(service.PROCESSORS, {"artists": boom}):
         await stack.publish({"id": str(uuid.uuid4()), "name": "poison"})
-        await asyncio.sleep(7)
-    assert 2 <= len(stack.deliveries) <= 4, f"record delivered {len(stack.deliveries)} times in 7 s"
+        assert await stack.dead_letter_reason() == "rejected"
+    assert len(stack.deliveries) == 1
+
+
+async def test_a_record_the_validator_rejects_vetoes_the_run(stack: Stack) -> None:
+    """F2, first half: the shared validator's verdict dead-letters the record, so the purge holds."""
+
+    async def reject(_connection: Any, _data: dict[str, Any]) -> None:
+        raise IdentifierValidationError("identifiers_version", "must be '1'")
+
+    with patch.dict(service.PROCESSORS, {"artists": reject}):
+        await stack.publish({"id": str(uuid.uuid4()), "name": "R1"})
+
+        async def dead() -> bool:
+            return await _DEAD_LETTERS_WAITING("artists") == 1
+
+        await until(dead, 10)
+        await stack.signal()
+        await _settled(stack)
+    assert len(stack.deliveries) == 2
+    assert await stack.rows() == 3
+    assert await stack.vetoed() == ["artists"]
+
+
+async def test_a_record_still_retrying_when_the_signal_lands_vetoes_the_run(stack: Stack) -> None:
+    """F2, second half: a requeued record waits out its backoff unacked while the signal latches."""
+    attempts: list[str] = []
+
+    async def fail_once(_connection: Any, data: dict[str, Any]) -> None:
+        attempts.append(data["id"])
+        if len(attempts) == 1:
+            raise psycopg.OperationalError("server closed the connection unexpectedly")
+
+    with patch.dict(service.PROCESSORS, {"artists": fail_once}):
+        await stack.publish({"id": str(uuid.uuid4()), "name": "R1"})
+        await stack.signal()
+        await _settled(stack)
+        assert len(attempts) == 1, "the signal must settle while R1 is still in its backoff"
+        assert await stack.rows() == 3
+        assert await stack.vetoed() == ["artists"]
+
+        async def recovered() -> bool:
+            return len(attempts) == 2
+
+        await until(recovered, 30)
+    purge = service.stale_row_purge
+    assert purge is not None
+    assert purge.retrying == frozenset()
+    assert await stack.dead_letter_reason() is None
 
 
 async def test_a_persistent_failure_dead_letters_at_the_budget(stack: Stack) -> None:

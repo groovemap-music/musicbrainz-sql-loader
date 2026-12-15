@@ -2598,8 +2598,8 @@ class TestOnDataMessageExtended:
 
     @pytest.mark.asyncio
     @patch("brainztableinator.brainztableinator.shutdown_requested", False)
-    async def test_handles_generic_exception_nack_with_requeue(self) -> None:
-        """Test generic exception triggers nack with requeue."""
+    async def test_handles_generic_exception_nack_without_requeue(self) -> None:
+        """A non-database exception is dead-lettered at once, where the purge veto sees it."""
         mock_message = AsyncMock()
         mock_message.body = json.dumps({"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}).encode()
 
@@ -2620,18 +2620,20 @@ class TestOnDataMessageExtended:
         ):
             await on_data_message(mock_message, "artists")
 
-        mock_message.nack.assert_called_once_with(requeue=True)
+        mock_message.nack.assert_called_once_with(requeue=False)
 
     @pytest.mark.asyncio
     @patch("brainztableinator.brainztableinator.shutdown_requested", False)
     async def test_nack_failure_is_visible_and_not_retried(self) -> None:
         """A terminal broker failure propagates without a second settlement attempt."""
+        from psycopg.errors import OperationalError
+
         mock_message = AsyncMock()
         mock_message.body = json.dumps({"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}).encode()
         mock_message.nack.side_effect = Exception("Nack failed")
 
         mock_pool = MagicMock()
-        mock_pool.connection.side_effect = Exception("Connection failed")
+        mock_pool.connection.side_effect = OperationalError("Connection failed")
 
         with (
             patch("brainztableinator.brainztableinator.connection_pool", mock_pool),
