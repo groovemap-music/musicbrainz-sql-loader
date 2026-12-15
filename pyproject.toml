@@ -22,7 +22,7 @@ license-files = ["LICENSE"]
 dependencies = [
     "aio-pika>=10.1.1",
     "groovemap-runtime[postgres,rabbitmq,otel]==0.1.0",
-    "orjson>=3.13.0",
+    "meteorjson>=3.13.0,<4",
     "psycopg[binary]>=3.3.5",
     "structlog>=26.1.0",
 ]
@@ -58,6 +58,8 @@ packages = ["brainztableinator"]
 
 [tool.uv]
 exclude-newer = "7 days"
+# Admit only the vetted security-fix release; retain the default cooldown otherwise.
+exclude-newer-package = { meteorjson = "2026-12-10T00:00:00Z" }
 # The schema producer's historical runtime URL is immutable; its dev dependency must resolve
 # against this loader's active tested runtime rather than force two revisions into one env.
 # An override also replaces this project's own requirement, so it lists exactly the extras the
