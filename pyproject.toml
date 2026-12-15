@@ -53,6 +53,25 @@ dev = [
     "ruff>=0.17.1",
 ]
 
+# Hatchling reads only .gitignore, so tracker and tool state hidden through .git/info/exclude
+# (.beads, .bh, .repowise, .100x, ...) would otherwise be packed into an sdist built on a
+# developer machine. An allowlist keeps the sdist the same wherever it is built.
+[tool.hatch.build.targets.sdist]
+include = [
+    "brainztableinator",
+    "contracts",
+    "tests",
+    "docs",
+    "scripts",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "pyproject.toml",
+    "uv.lock",
+    "Justfile",
+    "Dockerfile",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = ["brainztableinator"]
 
