@@ -186,6 +186,59 @@ async def test_replaced_timer_cannot_remove_the_next_timer() -> None:
     queue.cancel.assert_awaited_once()
 
 
+_SIGNAL = b'{"type":"extraction_complete","version":"20261105","started_at":"2026-11-05T00:00:00+00:00"}'
+
+
+async def _land_signal(reconciled: bool) -> tuple[list[bool], asyncio.Task[None], asyncio.Task[None] | None]:
+    """Arm the timer with file_complete, then handle the signal.
+
+    Returns the armed state seen while the signal was being handled, the timer file_complete
+    armed, and the timer armed once the signal was handled, if any.
+    """
+    service.queues["artists"] = AsyncMock()
+    service.consumer_tags["artists"] = "original"
+    seen: list[bool] = []
+
+    async def reconcile(_data_type: str, _data: object) -> bool:
+        # Stands for the purge, the derived refresh and the veto report, which all run here.
+        seen.append("artists" in service.consumer_cancel_tasks)
+        await asyncio.sleep(0)
+        seen.append("artists" in service.consumer_cancel_tasks)
+        return reconciled
+
+    await service._handle_data_message(AsyncMock(body=b'{"type":"file_complete","total_processed":0}'), "artists")
+    first_timer = service.consumer_cancel_tasks["artists"]
+    try:
+        with patch.object(service, "_reconcile_deleted_child_rows", reconcile):
+            await service._handle_data_message(AsyncMock(body=_SIGNAL), "artists")
+        return seen, first_timer, service.consumer_cancel_tasks.get("artists")
+    finally:
+        timers = [first_timer, *service.consumer_cancel_tasks.values()]
+        for timer in timers:
+            timer.cancel()
+        await asyncio.gather(*timers, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_the_signal_re_arms_the_timer_only_once_it_has_landed() -> None:
+    """Callers that wait on the purge's effect must still wait for the re-arm: it comes last."""
+    with patch.object(service, "CONSUMER_CANCEL_DELAY", 60):
+        seen, first_timer, rearmed = await _land_signal(reconciled=True)
+    assert seen == [False, False], "the timer stayed armed while the signal was being handled"
+    assert rearmed is not None, "landing the signal did not re-arm the timer"
+    assert rearmed is not first_timer
+    assert "artists" in service.completed_files
+
+
+@pytest.mark.asyncio
+async def test_a_failed_signal_leaves_the_timer_disarmed() -> None:
+    with patch.object(service, "CONSUMER_CANCEL_DELAY", 60), pytest.raises(service.ReconciliationFailed):
+        await _land_signal(reconciled=False)
+    assert "artists" not in service.consumer_cancel_tasks
+    assert "artists" not in service.completed_files
+    service.queues["artists"].cancel.assert_not_awaited()
+
+
 def test_sigterm_exits_cancel_teardown_without_sigkill() -> None:
     """Deliver a real SIGTERM while shutdown encounters an unresponsive broker RPC."""
     program = """
