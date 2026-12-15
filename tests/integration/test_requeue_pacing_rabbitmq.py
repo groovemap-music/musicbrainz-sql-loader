@@ -456,10 +456,25 @@ async def test_a_rejected_record_still_vetoes_the_run(stack: Stack) -> None:
 
 
 async def test_the_grace_timer_cannot_strand_a_signal_in_backoff(stack: Stack) -> None:
-    """file_complete arms the timer, the signal waits out a failure past it, the consumer stays."""
+    """file_complete arms the timer, the signal waits out a failure past it, the consumer stays.
+
+    The purge commit is not the end of the signal's handling: the derived refresh and the veto
+    report run after it, and only then is the timer re-armed. The report is held open here so the
+    test always sees that gap, rather than only when the machine is busy enough to widen it.
+    """
+    report = service._report_purge_vetoes
+    reporting = asyncio.Event()
+    release = asyncio.Event()
+
+    async def held_report() -> None:
+        reporting.set()
+        await release.wait()
+        await report()
+
     await stack.proxy.cut()
     with (
         patch.object(service, "CONSUMER_CANCEL_DELAY", 3),
+        patch.object(service, "_report_purge_vetoes", held_report),
         patch.dict(service.queues, {"artists": stack.queue}),
         patch.dict(service.consumer_tags, {"artists": stack.tag}),
     ):
@@ -478,4 +493,12 @@ async def test_the_grace_timer_cannot_strand_a_signal_in_backoff(stack: Stack) -
             return await stack.rows() == 2
 
         await until(reconciled, 70)
-        assert "artists" in service.consumer_cancel_tasks, "landing the signal did not re-arm the grace timer"
+        await asyncio.wait_for(reporting.wait(), 10)
+        assert "artists" not in service.consumer_cancel_tasks, "the timer was re-armed before the signal finished landing"
+        release.set()
+        try:
+            # The handler re-arms the timer on its way out; ``until`` polls on this loop, so it sees
+            # the 3 s timer before that timer can fire and remove itself.
+            await until(armed, 10)
+        except TimeoutError:
+            pytest.fail("landing the signal did not re-arm the grace timer")
