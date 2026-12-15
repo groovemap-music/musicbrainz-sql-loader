@@ -121,9 +121,30 @@ writes nothing; the table's `identity_link_events_idempotence_key` is a backstop
 a message published before it did (one still sitting in a dead-letter queue, say) carries none
 and is filed under `unversioned`.
 
-The loader's database role needs `INSERT` on `public.identity_link_events`. The statement reads
-the stored id without a row lock, so two messages for one MBID racing in separate transactions
-can record the earlier one's id as the later one's `before`.
+The loader's database role needs `INSERT` on `public.identity_link_events`.
+
+## One message per MBID at a time
+
+A consumer runs up to `POSTGRES_POOL_MAX_SIZE` deliveries at once, each in its own transaction,
+so two messages for one MBID (a replay, a re-run of the producer, a redelivery) can overlap. The
+first statement of every message is therefore a transaction-scoped advisory lock on its MBID,
+`pg_advisory_xact_lock(hashtextextended('mb:' || mbid, 0))`. A second message for the same MBID
+waits for the first to commit or roll back. The load runs at `READ COMMITTED`, where every
+statement reads what has committed when it starts, so everything the second message reads after
+the wait (the stored version, the aliases, the stored Discogs id its event compares against) is
+what the first one wrote.
+
+Without the lock, both messages read the row as it was before either wrote. Two versions published
+back to back then left the ledger with `1 -> 2` and `1 -> 3`, where the second event's `before` was
+an id the row no longer held. With it, the ledger records `1 -> 2` then `2 -> 3`. Messages for
+different MBIDs take different locks and never wait on each other.
+
+A release that names a Discogs release takes its `graph.issued_on` range lock right after the
+record lock. Every message takes the two in that order, so they cannot deadlock.
+
+The lock decides which message writes first, not which is newer. That is the ordering guard's job
+(below): with it on, an older message that waited on a newer one finds the newer version stored
+and writes nothing. With it off, the message that takes the lock last wins.
 
 ## Out-of-order records
 
@@ -139,8 +160,9 @@ changed it, and:
   record's, the record is acknowledged and nothing is written: not the row, its event, its
   relationships, external links, media edges or aliases. The log line is `Skipped a record older
   than the stored row`.
-- The upsert's `UPDATE` repeats the test, so the row and its event stay right even when that read
-  loses a race with a concurrent newer write.
+- That read runs after the record lock (above), so a newer message for the same MBID that was
+  still in flight has committed by then and the older record writes none of its child rows.
+- The upsert's `UPDATE` repeats the test, as a backstop for the row and its event.
 - A record with the same or a newer version is written as before. The version is not part of the
   no-op comparison, so an unchanged reload still writes nothing and the row keeps the version of
   its last change. Every dump since then carried the same content, so this is enough.

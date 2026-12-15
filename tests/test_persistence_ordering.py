@@ -19,6 +19,7 @@ from brainztableinator._persistence import (
     DUMP_VERSION_COLUMN,
     DUMP_VERSION_COLUMN_TYPE,
     ENTITY_TABLES,
+    RECORD_LOCK,
     PostgreSQLMusicBrainzWriter,
     dump_version_columns_present,
 )
@@ -119,6 +120,30 @@ async def test_the_lookup_returns_none_when_no_newer_row_is_stored(mock_connecti
     assert await PostgreSQLMusicBrainzWriter(version_guard=True).newer_stored_version(mock_connection, "label", str(uuid4()), DUMP_VERSION) is None
 
 
+# ── The record lock ──────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_the_record_lock_is_a_transaction_scoped_advisory_lock_on_the_mbid(mock_connection: Any, mock_cursor: Any) -> None:
+    mbid = str(uuid4())
+
+    await PostgreSQLMusicBrainzWriter().lock_record(mock_connection, mbid)
+
+    sql, params = mock_cursor.execute.await_args.args
+    assert sql == RECORD_LOCK
+    assert sql == "SELECT pg_advisory_xact_lock(hashtextextended('mb:' || %s::uuid::text, 0))"
+    assert params == (mbid,)
+
+
+@pytest.mark.parametrize("guarded", [False, True])
+@pytest.mark.asyncio
+async def test_the_record_lock_is_taken_whether_or_not_the_guard_is_on(mock_connection: Any, mock_cursor: Any, guarded: bool) -> None:
+    """The ledger needs the lock even before the schema declares `dump_version`."""
+    await PostgreSQLMusicBrainzWriter(version_guard=guarded).lock_record(mock_connection, str(uuid4()))
+
+    mock_cursor.execute.assert_awaited_once()
+
+
 # ── The versions the processor trusts ────────────────────────────────────────
 
 
@@ -162,6 +187,7 @@ def _writer(stored: str | None) -> MagicMock:
     writer = MagicMock()
     for operation in WRITE_OPERATIONS:
         setattr(writer, operation, AsyncMock())
+    writer.lock_record = AsyncMock()
     writer.newer_stored_version = AsyncMock(return_value=stored)
     return writer
 
@@ -195,6 +221,7 @@ async def test_a_record_older_than_the_stored_row_writes_nothing(
 
     await getattr(MusicBrainzRecordProcessor(writer, MagicMock(), MagicMock()), process)(MagicMock(), record)
 
+    writer.lock_record.assert_awaited_once()
     writer.newer_stored_version.assert_awaited_once()
     assert writer.newer_stored_version.await_args.args[1:] == (entity, record["mbid"], "20261101")
     for operation in WRITE_OPERATIONS:
@@ -214,6 +241,50 @@ async def test_a_current_record_hands_its_version_to_the_write(process: str, _en
     assert getattr(writer, upsert).await_args.args[3] == "20261101"
     writer.insert_relationships.assert_awaited_once()
     writer.insert_external_links.assert_awaited_once()
+
+
+@pytest.mark.parametrize(("process", "entity", "upsert", "fields"), PROCESSES)
+@pytest.mark.parametrize("stored", [None, "20261201"])
+@pytest.mark.asyncio
+async def test_every_record_takes_its_lock_before_any_other_statement(
+    monkeypatch: pytest.MonkeyPatch,
+    process: str,
+    entity: str,
+    upsert: str,
+    fields: dict[str, Any],
+    stored: str | None,
+) -> None:
+    """Two messages for one MBID overlap in a consumer; the lock must precede every read they make.
+
+    The stale check, the alias reads and the entity write all run after it, so a second message
+    waits for the first and then sees what it committed. Taken for a stale record too, which is
+    what lets its check see a newer message that was still in flight.
+    """
+    order: list[str] = []
+
+    def _track(name: str) -> AsyncMock:
+        return AsyncMock(side_effect=lambda *_args, **_kwargs: order.append(name) or {})
+
+    monkeypatch.setattr("brainztableinator._record_processing.resolve_aliases", _track("resolve_aliases"))
+    monkeypatch.setattr("brainztableinator._record_processing.attach_aliases", _track("attach_aliases"))
+    writer = _writer(stored=stored)
+    writer.lock_record.side_effect = lambda *_args: order.append("lock_record")
+    writer.newer_stored_version.side_effect = lambda *_args: order.append("newer_stored_version") or stored
+    for operation in WRITE_OPERATIONS:
+        getattr(writer, operation).side_effect = lambda *_args, _name=operation: order.append(_name)
+    record = _stale_record(fields)
+    conn = MagicMock()
+
+    await getattr(MusicBrainzRecordProcessor(writer, MagicMock(), MagicMock()), process)(conn, record)
+
+    assert order[:2] == ["lock_record", "newer_stored_version"]
+    assert order.count("lock_record") == 1
+    assert writer.lock_record.await_args.args == (conn, record["mbid"])
+    assert writer.newer_stored_version.await_args.args[1] == entity
+    if stored is None:
+        assert upsert in order
+    if stored is None and process == "process_release":
+        assert order.index("lock_release_media") == 2
 
 
 # ── The startup probe ────────────────────────────────────────────────────────

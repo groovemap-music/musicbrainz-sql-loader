@@ -82,9 +82,9 @@ EXTERNAL_LINK_SEEN_INSERT = _EXTERNAL_LINK_INSERT + "DO NOTHING"
 # change), and `inserted` adds the row only when there is none: `ON CONFLICT DO NOTHING` takes no lock
 # on the existing row, where `DO UPDATE ... WHERE` would lock, dirty and log every page it skipped.
 # When the row exists and differs, `inserted` meets it (or the version `updated` just wrote) and does
-# nothing, so at most one of the two returns a row. Two messages inserting the same new MBID at once
-# both reach `DO NOTHING` after the first commits, and the second's values wait for the next reload;
-# both come from one extraction, so they carry the same record.
+# nothing, so at most one of the two returns a row. Two messages for the same new MBID never
+# insert at once: the record lock (`lock_record`) makes the second wait for the first to commit,
+# and it then finds that row and updates it like any other.
 #
 # The Identity Ledger's live half rides on the same statement. A load that changes an existing row's
 # Discogs id records the change in `public.identity_link_events`, so the event commits or rolls back
@@ -106,11 +106,17 @@ EXTERNAL_LINK_SEEN_INSERT = _EXTERNAL_LINK_INSERT + "DO NOTHING"
 # `entity_kind` is the value `provider_aliases` holds for the MusicBrainz row: `master` for a
 # release group, as `_record_processing.RELEASE_GROUP_ENTITY_KIND` states.
 #
-# `old` takes no row lock: a lock taken inside this statement could be skipped as
-# self-modified if `updated` ran first, and taking it in a statement of its own would add the
-# round trip this design avoids. Two messages for one MBID racing in separate transactions can
-# therefore record the earlier one's stored id as the later one's `before`. Each message is one
-# transaction, so the one `event_at` per transaction never collides within the idempotence key.
+# `old` takes no row lock of its own: a lock taken inside this statement could be skipped as
+# self-modified if `updated` ran first. What keeps it true is the record lock (`lock_record`):
+# every `process_*` takes a transaction-scoped advisory lock on the MBID as its first statement,
+# so two messages for one MBID, which a consumer runs as concurrent transactions, never overlap.
+# The second waits for the first to commit, and because the transaction runs at READ COMMITTED,
+# where each statement takes a fresh snapshot, every statement after the wait (the stale check,
+# the alias reads, this write) sees what the first committed. `old` is then the id the first
+# message stored, never the id both read before either wrote, so the ledger records each change
+# as it happened rather than a `1 -> 3` jump over a `2` that was stored and replaced. Each
+# message is one transaction, so the one `event_at` per transaction never collides within the
+# idempotence key.
 #
 # **Ordering.** A message can arrive after a newer one for the same MBID: a dead letter replayed
 # once the next dump has loaded, or a redelivery that lost a race. The value comparison above
@@ -133,9 +139,15 @@ EXTERNAL_LINK_SEEN_INSERT = _EXTERNAL_LINK_INSERT + "DO NOTHING"
 #
 # The guard keeps the row and the ledger right. The record processor also asks
 # `newer_stored_version` before it writes anything, so a stale message writes no relationship,
-# external link, media edge or alias either. That read takes no lock, for the same reason `old`
-# takes none; two messages of different dumps racing for one MBID in the same instant can still
-# let the older one's child rows through, but never its row or its event.
+# external link, media edge or alias either. It asks after taking the record lock, so a newer
+# message for the same MBID that is still in flight has committed by then and the older one sees
+# its version: two messages of different dumps racing in the same instant write the newer one's
+# row and child rows, whichever reaches the lock first.
+#
+# The lock orders the messages but cannot tell which is newer, so the final row is right only
+# with the guard on. Without it (a schema that does not declare `dump_version` yet) the last
+# message to take the lock wins, which is the delivery order unless two deliveries for one MBID
+# are in flight together and the later one reaches the lock first.
 
 
 class DuplicateMediumError(DataError):
@@ -310,6 +322,10 @@ _NEWER_STORED_VERSIONS: dict[str, str] = {
     for kind, entity in ENTITY_TABLES.items()
 }
 
+# The record lock: one transaction-scoped advisory lock per MBID, keyed on its canonical text so
+# an upper-case spelling of the same UUID takes the same lock. See `lock_record`.
+RECORD_LOCK = "SELECT pg_advisory_xact_lock(hashtextextended('mb:' || %s::uuid::text, 0))"
+
 _COLUMN_TYPE = "SELECT data_type FROM information_schema.columns WHERE table_schema = %s AND table_name = %s AND column_name = %s"
 
 
@@ -356,6 +372,8 @@ async def dump_version_columns_present(connection_pool: Any, logger: Any) -> boo
 
 class MusicBrainzWriter(Protocol):
     """Database operations required by MusicBrainz record processing."""
+
+    async def lock_record(self, conn: Any, mbid: str) -> None: ...
 
     async def newer_stored_version(self, conn: Any, entity: str, mbid: str, dump_version: str | None) -> str | None: ...
 
@@ -421,6 +439,25 @@ class PostgreSQLMusicBrainzWriter:
     def set_version_guard(self, enabled: bool) -> None:
         """Enable the ordering guard once the startup probe has found `dump_version` on every entity table."""
         self._version_guard = enabled
+
+    async def lock_record(self, conn: Any, mbid: str) -> None:
+        """Serialize every message for one MBID until this transaction commits or rolls back.
+
+        Each consumer runs several deliveries at once, each in its own transaction, so two
+        messages for one MBID (a replay, a re-run of the producer, a redelivery) can overlap.
+        Unlocked, both read the stored row from before either wrote: the later one records the
+        earlier one's `before` in the identity ledger, and the stale check of an older one misses
+        the newer one still in flight. The caller takes this lock before any other statement of
+        the message, so the second message waits for the first to finish and every statement it
+        runs afterwards reads what the first committed (see "Ordering" above).
+
+        Taken before `lock_release_media` and never after it, and one transaction holds one record
+        lock, so the two locks are always acquired in the same order and cannot close a cycle.
+        The key carries no entity type: MBIDs are unique across MusicBrainz, and a collision of
+        two keys only makes one message wait for an unrelated one.
+        """
+        async with conn.cursor() as cursor:
+            await cursor.execute(RECORD_LOCK, (mbid,))
 
     async def newer_stored_version(self, conn: Any, entity: str, mbid: str, dump_version: str | None) -> str | None:
         """Return the stored row's dump version when it is newer than this message's, else `None`.
@@ -559,10 +596,11 @@ class PostgreSQLMusicBrainzWriter:
         second writer wait for the first to commit, then prune what it wrote and insert its own,
         so the last committer's edges win. The lock is released by commit or rollback.
 
-        Callers take it before any other write in the transaction. Every writer of the range
-        then acquires it first, so waiting on it can never close a cycle with row locks held
-        by another writer of the same range. One message holds at most one such lock, because
-        one transaction processes one release; taking it again is a no-op.
+        Callers take it before any write in the transaction, right after the record lock
+        (`lock_record`), which is the only lock held before it. Every writer of the range
+        acquires the two in that order, so waiting on it can never close a cycle with row locks
+        or a record lock held by another writer of the same range. One message holds at most one
+        such lock, because one transaction processes one release; taking it again is a no-op.
         """
         async with conn.cursor() as cursor:
             await cursor.execute(

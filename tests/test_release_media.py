@@ -51,6 +51,7 @@ def _writer() -> MagicMock:
         "replace_release_media_edges",
     ):
         setattr(writer, operation, AsyncMock())
+    writer.lock_record = AsyncMock()
     writer.newer_stored_version = AsyncMock(return_value=None)
     return writer
 
