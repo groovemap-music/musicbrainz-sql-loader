@@ -54,7 +54,7 @@ from brainztableinator._purge_veto import (
     recorded_vetoes,
 )
 from brainztableinator._reconciliation import StaleChildRowPurge, reconciliation_columns_present
-from brainztableinator._record_processing import MusicBrainzRecordProcessor
+from brainztableinator._record_processing import MusicBrainzRecordProcessor, json_type_name, malformed_child_rows
 from brainztableinator._seen_lists import reopen_lost_lists, resolve_reload_mode
 from brainztableinator.config import MusicBrainzSQLLoaderConfig
 from brainztableinator.queue_names import (
@@ -1323,10 +1323,17 @@ async def _handle_data_message(
     ``classifier`` learns the record's id before the write, so a failure can mark it retrying.
     """
     try:
-        data: dict[str, Any] = loads(message.body)
+        decoded: Any = loads(message.body)
     except Exception as error:
         logger.error("❌ Failed to parse message", error=str(error))
         return _reject(data_type, type(error).__name__)
+    if not isinstance(decoded, dict):
+        # Valid JSON is not yet a message: every record and signal is an object. Anything else
+        # (`[]`, `null`, a string) fails the same way on every delivery, so it is dead-lettered
+        # here, named for what it is, rather than failing further in on a missing `.get`.
+        logger.error("❌ Message body is not a JSON object", data_type=data_type, body_type=json_type_name(decoded))
+        return _reject(data_type, "ValidationError")
+    data: dict[str, Any] = decoded
 
     if data.get("type") not in ("file_complete", "extraction_complete"):
         # The next extraction's first record re-arms starvation/completion detection
@@ -1391,6 +1398,12 @@ async def _handle_data_message(
     if processor is None:
         logger.error("❌ No processor for data type", data_type=data_type)
         return _reject(data_type, "UnknownEntity")
+
+    malformed = malformed_child_rows(data)
+    if malformed is not None:
+        # Checked before a connection is taken: the write would fail on it every time.
+        logger.error("❌ Nacking record with malformed child rows", data_type=data_type, data_id=data_id, error=malformed)
+        return _reject(data_type, "ValidationError")
 
     if classifier is not None:
         classifier.record_id = data_id

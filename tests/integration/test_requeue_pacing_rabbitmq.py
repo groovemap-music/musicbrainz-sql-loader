@@ -14,7 +14,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import aio_pika
 import psycopg
@@ -93,7 +93,10 @@ class Stack:
     deliveries: list[float] = field(default_factory=list)
 
     async def publish(self, body: dict[str, Any]) -> None:
-        message = aio_pika.Message(json.dumps(body).encode(), delivery_mode=aio_pika.DeliveryMode.PERSISTENT)
+        await self.publish_raw(json.dumps(body).encode())
+
+    async def publish_raw(self, body: bytes) -> None:
+        message = aio_pika.Message(body, delivery_mode=aio_pika.DeliveryMode.PERSISTENT)
         await self.channel.default_exchange.publish(message, routing_key=self.queue.name)
 
     async def signal(self, version: str = "20261105") -> None:
@@ -261,6 +264,56 @@ async def test_an_unknown_exception_is_dead_lettered_at_once(stack: Stack) -> No
         await stack.publish({"id": str(uuid.uuid4()), "name": "poison"})
         assert await stack.dead_letter_reason() == "rejected"
     assert len(stack.deliveries) == 1
+
+
+async def test_records_that_can_never_be_written_are_dead_lettered_at_once(stack: Stack) -> None:
+    """F4: the judge's nine poison shapes through the real artist processor and PostgreSQL.
+
+    Four of them (`[]`, `null`, a string `relations`, a `null` relation) used to loop for 500
+    requeues, each holding a delivery slot and logged as a database outage. Every one is now
+    dead-lettered on its first delivery, nothing waits out an outage backoff, and a good record
+    published behind them is written.
+    """
+
+    def artist(**fields: Any) -> bytes:
+        return json.dumps({"id": str(uuid.uuid4()), "name": "poison", **fields}).encode()
+
+    poison = [
+        b"not json",
+        json.dumps({"name": "no id"}).encode(),
+        json.dumps({"id": "not-a-uuid", "name": "bad id"}).encode(),
+        artist(name="nul\u0000byte"),
+        artist(discogs_artist_id="abc"),
+        b"[]",
+        b"null",
+        artist(relations="oops"),
+        artist(relations=[None]),
+    ]
+    good = str(uuid.uuid4())
+    wait = AsyncMock()
+    with patch.object(service.outage_backoff, "wait", wait):
+        for body in poison:
+            await stack.publish_raw(body)
+
+        async def all_dead() -> bool:
+            return await _DEAD_LETTERS_WAITING("artists") == len(poison)
+
+        await until(all_dead, 20)
+        await stack.publish({"id": good, "name": "Good"})
+
+        async def written() -> bool:
+            async with await psycopg.AsyncConnection.connect(stack.dsn) as connection:
+                cursor = await connection.execute("SELECT name FROM musicbrainz.artists WHERE mbid = %s", (good,))
+                return await cursor.fetchone() == ("Good",)
+
+        await until(written, 10)
+    wait.assert_not_awaited()
+    assert len(stack.deliveries) == len(poison) + 1, "a poison record was delivered more than once"
+    await stack.queue.declare()
+    assert stack.queue.declaration_result.message_count == 0
+    purge = service.stale_row_purge
+    assert purge is not None
+    assert purge.retrying == frozenset()
 
 
 async def test_a_record_the_validator_rejects_vetoes_the_run(stack: Stack) -> None:

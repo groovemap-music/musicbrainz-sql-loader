@@ -162,6 +162,45 @@ def _dump_version(record: dict[str, Any]) -> str | None:
 # catalog API and the graph enricher (which reads the message, not this column) were checked.
 _CHILD_ROW_KEYS = frozenset({"relations", "external_links"})
 
+
+def json_type_name(value: object) -> str:
+    """Name a decoded JSON value's type as JSON does, for a log line about a malformed message."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return type(value).__name__
+
+
+def malformed_child_rows(record: dict[str, Any]) -> str | None:
+    """Name the child-row field a record cannot be written with, or return `None` when it can.
+
+    `relations` and `external_links` may be absent, and otherwise must be an array of JSON objects:
+    the writers read each entry with `.get`. Any other shape fails the same way on every delivery,
+    so it is a verdict on the record, found before a connection or write slot is taken for it.
+    An explicit `null` is refused too: read as "no rows", it would let the purge delete the
+    record's stored relationships, and a dead letter vetoes the purge instead.
+    """
+    for key in sorted(_CHILD_ROW_KEYS):
+        if key not in record:
+            continue
+        rows = record[key]
+        if not isinstance(rows, list):
+            return f"{key}: must be an array of objects, not {json_type_name(rows)}"
+        for index, row in enumerate(rows):
+            if not isinstance(row, dict):
+                return f"{key}[{index}]: must be an object, not {json_type_name(row)}"
+    return None
+
+
 # `dump_version` is the envelope's, not the entity's: it names the dump the message came from and
 # changes every month for a record whose content did not, which is why the producer keeps it out of
 # the record's `sha256`. Stored in `data`, it made every reload look like a change to every entity,
