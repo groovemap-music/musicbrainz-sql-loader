@@ -65,6 +65,61 @@ See [Import and restart behavior](docs/musicbrainz-sync.md),
 [consumer draining](docs/consumer-cancellation.md), and
 [completion tracking](docs/file-completion-tracking.md) for operational detail.
 
+## Run it locally
+
+This loads one artist end to end on your machine: a throwaway PostgreSQL, a throwaway
+RabbitMQ, the schema, the loader, and one sample message. It needs Docker and
+[uv](https://docs.astral.sh/uv/), and runs from a checkout of this repository. The images are
+the pinned ones the integration tests use. The passwords are throwaway values for these
+containers only.
+
+`musicbrainz-sql-loader --help` and `--version` print and exit without starting anything.
+
+1. Start PostgreSQL and RabbitMQ, and wait for both to accept connections:
+
+```bash services
+docker run --detach --rm --name msl-postgres --env POSTGRES_PASSWORD=local-only --publish 127.0.0.1:5432:5432 postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
+docker run --detach --rm --name msl-rabbitmq --env RABBITMQ_DEFAULT_USER=loader --env RABBITMQ_DEFAULT_PASS=local-only --publish 127.0.0.1:5672:5672 rabbitmq:4-management@sha256:c200fd496482cda18c412be4e6f244830e1e75949b8cf5f0e887cea9ea456109
+until docker exec msl-postgres pg_isready -q -U postgres; do sleep 1; done
+until docker exec --user rabbitmq msl-rabbitmq rabbitmq-diagnostics -q check_port_listener 5672; do sleep 1; done
+```
+
+2. Set the six required variables, then create the schema. The loader issues no DDL, so this
+   runs the pinned `groovemap-database-schema` initializer for PostgreSQL only:
+
+```bash schema
+uv sync --dev --frozen
+export POSTGRES_HOST=127.0.0.1 POSTGRES_USERNAME=postgres POSTGRES_PASSWORD=local-only POSTGRES_DATABASE=postgres
+export RABBITMQ_HOST=127.0.0.1 RABBITMQ_USERNAME=loader RABBITMQ_PASSWORD=local-only
+uv run python scripts/apply-schema.py
+```
+
+3. Start the loader in this shell, or in a second one with the same variables exported. It
+   declares its queues on the broker, so start it before publishing. `STARTUP_DELAY=0` skips
+   the five-second wait meant for Compose:
+
+```bash loader
+STARTUP_DELAY=0 uv run musicbrainz-sql-loader
+```
+
+4. Publish one sample artist to the `groovemap-musicbrainz-artists` exchange and read it back:
+
+```bash publish
+uv run python scripts/publish-sample-artist.py
+docker exec msl-postgres psql -U postgres -c "SELECT mbid, name, type, area FROM musicbrainz.artists"
+```
+
+   After a moment the query returns one row, `Nirvana`, `Group`, `United States`. The message
+   is the artist record `scripts/publish-sample-artist.py` builds: `id` (the MBID), `name`,
+   `sort_name`, `mb_type`, `area`, `begin_date`, `end_date` and `ended`. Publishing it again
+   changes nothing.
+
+5. Stop the loader with Ctrl+C, then remove both containers and their volumes:
+
+```bash cleanup
+docker rm --force --volumes msl-postgres msl-rabbitmq
+```
+
 ## Configuration
 
 PostgreSQL and RabbitMQ credentials are required. Credentials support the Docker

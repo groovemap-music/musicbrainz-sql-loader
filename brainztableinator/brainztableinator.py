@@ -1,5 +1,7 @@
+import argparse
 import asyncio
 import contextlib
+import importlib.metadata
 import os
 import signal
 import sys
@@ -80,6 +82,7 @@ from brainztableinator.queue_names import (
 logger = structlog.get_logger(__name__)
 
 SERVICE_NAME = "musicbrainz-sql-loader"
+DISTRIBUTION_NAME = "groovemap-musicbrainz-sql-loader"
 # The queue suffix is a durable broker identifier used by deployed installations.
 # Changing it would create new queues and strand messages in the existing queues.
 AMQP_CONSUMER_ID = "brainztableinator"
@@ -1924,12 +1927,44 @@ async def main() -> None:
         shutdown_telemetry()
 
 
+CLI_DESCRIPTION = (
+    "Consume MusicBrainz catalog events from RabbitMQ and load them into PostgreSQL. Run with no arguments to start the service; it takes no options."
+)
+CLI_EPILOG = (
+    "Required environment: RABBITMQ_USERNAME, RABBITMQ_PASSWORD, POSTGRES_HOST, POSTGRES_USERNAME, "
+    "POSTGRES_PASSWORD, POSTGRES_DATABASE (credentials also read NAME_FILE). Optional: RABBITMQ_HOST "
+    "(default rabbitmq), RABBITMQ_PORT, POSTGRES_PORT, HEALTH_PORT (8002), STARTUP_DELAY (5). "
+    "See README.md 'Run it locally' and docs/configuration.md."
+)
+
+
+def _package_version() -> str:
+    """Return the installed distribution version, or ``unknown`` when run from an unbuilt tree."""
+    try:
+        return importlib.metadata.version(DISTRIBUTION_NAME)
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
+
+
+def parse_cli_args(argv: list[str] | None = None) -> None:
+    """Handle ``--help`` and ``--version``, and reject anything else, before the service starts.
+
+    argparse prints and exits 0 for the two flags, and exits 2 on an unknown argument, so none of
+    them reach logging, telemetry, the startup delay or any connection.
+    """
+    parser = argparse.ArgumentParser(prog=SERVICE_NAME, description=CLI_DESCRIPTION, epilog=CLI_EPILOG)
+    parser.add_argument("--version", action="version", version=f"%(prog)s {_package_version()}")
+    parser.parse_args(argv)
+
+
 def cli() -> None:
     """Run the async service from a console-script entry point.
 
     A startup give-up exits 1 so Docker's restart: on-failure policy sees a failure; a
-    signal-driven shutdown returns normally and exits 0.
+    signal-driven shutdown returns normally and exits 0. ``--help`` and ``--version`` exit 0
+    before anything starts.
     """
+    parse_cli_args()
     try:
         run(main())
     except StartupError:

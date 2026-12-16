@@ -105,6 +105,8 @@ lines-after-imports = 2
 "brainztableinator/brainztableinator.py" = ["T201"]
 "tests/**/*.py" = ["PLC", "S105", "T201"]
 "scripts/*.py" = ["S108", "T201"]
+"tests/test_readme_run.py" = ["S603"]
+"tests/integration/test_readme_run.py" = ["S603", "S607"]
 
 [tool.mypy]
 python_version = "3.14"
