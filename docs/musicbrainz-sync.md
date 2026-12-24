@@ -276,8 +276,7 @@ and whether the registration happened during recovery, and `close_rabbitmq_conne
 clearing it — see [Restart guarantees](#restart-guarantees) above.
 
 **Established cause (defect 2 — an unconfirmed cancellation holds the channel RPC lock).**
-The cancellation epic `gm-musicbrainz-sql-loader-i8v` records the deliberate local
-reproduction on 2026-09-28 and points to `gm-musicbrainz-sql-loader-35v` for the evidence.
+A deliberate local reproduction on 2026-09-28 established it.
 The loader used `await queue.cancel(consumer_tag, nowait=True)` on completion and shutdown.
 In the affected aiormq implementation, a nowait `Basic.Cancel` waits for a `CancelOk`
 that RabbitMQ never sends, holding the channel RPC lock without a timeout. The first
@@ -292,7 +291,7 @@ recovery defect fixed by `f9ef40d` on 2026-07-20 also predates the 2026-08-17 in
 is not its cause. The never-started detector remains valuable diagnostic instrumentation;
 it does not replace fixing the cancellation RPC.
 
-`gm-musicbrainz-sql-loader-i8v.1` changes both cancellation paths to wait for `cancel-ok`
+The cancellation fix changes both cancellation paths to wait for `cancel-ok`
 with bounded RPC/task deadlines. It retains uncertain tags, reports cancellation failure
 in health, and requests confirmed channel closure before recovery. The next extraction's
 first record clears that type's completion marker and old grace timer. Regression tests
@@ -300,8 +299,7 @@ exercise consecutive cancels on one channel, timeout recovery, next-run delivery
 races, truthful registration history, and actual SIGTERM teardown. See
 [Consumer cancellation and draining](consumer-cancellation.md).
 
-**Live incident closeout remains an operator action**, tracked in
-`gm-musicbrainz-sql-loader-35v` and its child work. The code change does not certify
+**Live incident closeout remains an operator action.** The code change does not certify
 production recovery or decide the fate of parked messages:
 
 1. Integrate and deploy the SQL-loader and graph-enricher cancellation fixes. Retain the
@@ -315,10 +313,10 @@ production recovery or decide the fate of parked messages:
    `groovemap-musicbrainz-brainzgraphinator-release-groups` each have `consumers > 0` and depths decrease across
    successive samples. A registration log or green application healthcheck alone is not
    proof that the broker subscriptions are alive and draining.
-4. Record broker samples, final message disposition, and the recovery outcome on the
-   incident bead. DLQ bounding remains the separate deployment policy work below.
+4. Record broker samples, final message disposition, and the recovery outcome with the
+   incident. DLQ bounding remains the separate deployment policy work below.
 
-DLQ bounding itself is [`gm-deployment-8mb`](https://github.com/groovemap-music/deployment): a
+DLQ bounding itself belongs to [the deployment repository](https://github.com/groovemap-music/deployment): a
 broker policy that bounds the classic DLQs directly (`.dlq` queues stay `x-queue-type: classic`
 here, matching every sibling catalog service — RabbitMQ cannot change an existing queue's type
 in place, and redeclaring an existing classic DLQ as quorum fails `PRECONDITION_FAILED` at

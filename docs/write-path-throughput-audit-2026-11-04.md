@@ -1,8 +1,7 @@
 # Write-path throughput audit, 2026-11-04
 
-Bead `gm-musicbrainz-sql-loader-5wwo`. Read-only audit of how fast this loader can commit a
-full MusicBrainz extraction to PostgreSQL, done before MusicBrainz is enabled on lux. No
-production code changed.
+Read-only audit of how fast this loader can commit a full MusicBrainz extraction to PostgreSQL,
+done before MusicBrainz is enabled on the reference deployment. No production code changed.
 
 ## Scope and honesty about the evidence
 
@@ -11,7 +10,7 @@ production code changed.
   the shared alias helpers in `python-libraries` (`common/identity.py`) and the DDL and
   indexes in `database-schema` (`postgres.py`, pinned 0.6.1).
 - **The timings are from synthetic records, not a real MusicBrainz sample.** No real sample
-  was available without touching lux, which this audit must not do. Records were generated
+  was available without touching the reference deployment, which this audit must not do. Records were generated
   with MusicBrainz-like shapes: per artist 25 relations and 6 links; per release 12
   relations and 3 links, one media item, and a Discogs id on one third of releases; per
   release group 3 relations and 2 links; per label 5 relations and 3 links. The mix was 60%
@@ -20,8 +19,8 @@ production code changed.
   absolute number below moves with it.
 - **Every rate here is optimistic.** The tables were nearly empty, the database was on
   loopback, and the setup had no other writers. Btree depth, cache hit rate and checkpoint
-  pressure all degrade as the tables fill, and lux adds network latency. Treat each rate as a
-  ceiling for this code and each duration as a floor. MusicBrainz is not loaded on lux yet,
+  pressure all degrade as the tables fill, and the reference deployment adds network latency. Treat each rate as a
+  ceiling for this code and each duration as a floor. MusicBrainz is not loaded on the reference deployment yet,
   so there is no production MusicBrainz measurement to compare against.
 - Setup: `postgres:18-alpine` in Docker on macOS, loopback, `fsync=on`, default settings,
   schema from `create_postgres_schema` (database-schema 0.6.1), 2,000 records per run,
@@ -81,7 +80,7 @@ Interpretation:
   fix. The Discogs lesson does not transfer as a commit-count lever; what would transfer is
   fewer round trips per record (see ranked list).
 - The service already runs C-style concurrency in production (12 slots per pool), so 247 rec/s
-  on this laptop is the closest figure to the deployed shape. lux has real network latency
+  on this laptop is the closest figure to the deployed shape. The reference deployment has real network latency
   to Postgres and a durable-storage fsync, both of which this loopback setup understates.
 
 ### Rerun and update cost (run D, relationships)
@@ -135,13 +134,13 @@ Ordered by expected effect on full-load duration and by confidence.
    write cost, and two endpoint indexes overlap `idx_mb_rels_source` and `_target`. This is a
    `database-schema` change, and its readers (the `graph.mb_rel_*` views) decide which are
    needed. File against that repo; do not drop anything here.
-4. **Coordinate the natural-key shape with `gm-database-schema-bmxc`.** *Needs input from
-   that bead.* `relationships_natural_key` is `UNIQUE NULLS NOT DISTINCT` over eight columns
+4. **Coordinate the natural-key shape with database-schema's planned natural-key change.**
+   *Needs input from database-schema.* `relationships_natural_key` is `UNIQUE NULLS NOT DISTINCT` over eight columns
    including `attributes jsonb`. The conflict target in `_persistence.py` mirrors it
    exactly, so any key change is a coordinated change across both repositories. A narrower
    key (for example a hash of the distinguishing columns) would shrink the largest index and
-   speed conflict detection. I could not read `gm-database-schema-bmxc` from this worktree
-   (`bd` is not available here), so its current proposal is not reflected.
+   speed conflict detection. That change's current proposal was not available to this audit,
+   so it is not reflected.
 5. **Stop storing relations and links twice.** *Medium confidence on size, low on effect on
    speed.* `data` receives the whole record, including `relations` and `external_links`, and
    those are also written to their tables. That inflates heap and WAL for artists and
@@ -197,7 +196,7 @@ How the figure should scale with the real data:
 - **Rate falls as tables grow.** `relationships` and its eight indexes will outgrow
   `shared_buffers`, and `provider_aliases` and `catalog_items` share the same pressure. Expect
   the real run to be slower than the ceiling above, hence "floor".
-- **Network latency to lux is not in the numbers.** With about 7 dependent round trips per
+- **Network latency to the reference deployment is not in the numbers.** With about 7 dependent round trips per
   record, each extra millisecond of latency adds about 7 ms to every record's time on its
   connection.
 - **A rerun costs about the same as a first load** (run D), so a re-extraction will need the
@@ -206,15 +205,15 @@ How the figure should scale with the real data:
   doubled `data`. Size the volume from the real relationship count, which this audit could not
   obtain, before the first load.
 
-**Reference point, not a prediction.** The dispatcher reports that the Discogs loader ran at
-about 2M records an hour on lux, roughly 555 rec/s, with batched writes. That is a different
+**Reference point, not a prediction.** The Discogs loader was reported to run at
+about 2M records an hour on the reference deployment, roughly 555 rec/s, with batched writes. That is a different
 loader on different data. It does show the order of magnitude that is reachable, and finding 1
 is aimed at closing part of that gap: at 555 rec/s, 13.0M records would take about 6.5 h.
 
-This estimate should be replaced by a measured run once `gm-deployment-vc5s` plans the first
-full MusicBrainz load.
+This estimate should be replaced by a measured run once the deployment repository plans the
+first full MusicBrainz load.
 
-## Proposed follow-up beads (not filed; the bead says nothing is implemented here)
+## Proposed follow-up work (not filed; this audit implements nothing)
 
 1. `musicbrainz-sql-loader`: cut round trips per record by bulking alias resolution and
    pipelining media and child-row writes (finding 1). Acceptance: record rate, measured with
@@ -222,7 +221,7 @@ full MusicBrainz load.
 2. `musicbrainz-sql-loader` plus `database-schema`: stop rewriting unchanged relationships
    and links while keeping delete reconciliation correct (finding 2).
 3. `database-schema`: review the eight indexes on `musicbrainz.relationships`
-   (finding 3), and the natural-key width with `gm-database-schema-bmxc` (finding 4).
+   (finding 3), and the natural-key width with its planned natural-key change (finding 4).
 4. `musicbrainz-sql-loader` plus `database-schema`: stop duplicating `relations` and
    `external_links` inside `data` (finding 5).
 5. `deployment`: first-load Postgres settings and volume sizing for MusicBrainz

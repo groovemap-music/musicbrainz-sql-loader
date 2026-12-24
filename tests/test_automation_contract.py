@@ -170,6 +170,6 @@ def test_publication_hygiene_runs_the_fetched_pinned_recipe() -> None:
     setup = justfile.split("\nsetup:\n", 1)[1].split("\n\n", 1)[0]
     source_check = [line for line in justfile.splitlines() if line.startswith("source-check:")]
     assert "just hygiene --fetch" in setup
-    assert source_check == ['source-check: format-check lint contract-check (hygiene "--base" "origin/main")']
+    assert source_check == ['source-check: format-check lint contract-check docs-check (hygiene "--base" "origin/main")']
     assert "hygiene *args:\n" in justfile
     assert not (ROOT / "scripts" / "publication-hygiene.py").exists()
