@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "groovemap-musicbrainz-sql-loader"
 version = "0.9.1"
-description = "Consume MusicBrainz events and load the complete dataset into GrooveMap PostgreSQL"
+description = "Consume MusicBrainz events and load MusicBrainz artists, labels, release groups and releases, with their relationships and external links, into GrooveMap PostgreSQL"
 authors = [{name = "Robert Wlodarczyk", email = "robert@simplicityguy.com"}]
 readme = "README.md"
 requires-python = ">=3.14,<3.15"
