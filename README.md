@@ -1,9 +1,9 @@
 # GrooveMap musicbrainz-sql-loader
 
-`musicbrainz-sql-loader` consumes versioned MusicBrainz catalog events and loads the
-complete MusicBrainz dataset into PostgreSQL. It owns the SQL write path for artists,
-labels, release groups, releases, relationships, and external links; it does not create
-or migrate the database schema.
+`musicbrainz-sql-loader` consumes versioned MusicBrainz catalog events and loads MusicBrainz
+artists, labels, release groups and releases, with their relationships and external links,
+into PostgreSQL. It owns the SQL write path for those tables; it does not create or migrate
+the database schema.
 
 ```mermaid
 flowchart LR

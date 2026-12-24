@@ -3,7 +3,7 @@
 The import starts in
 [`musicbrainz-ingestion`](https://github.com/groovemap-music/musicbrainz-ingestion), which
 reads MusicBrainz JSONL dumps and publishes catalog events. `musicbrainz-sql-loader` is the
-PostgreSQL consumer for the complete MusicBrainz dataset. `musicbrainz-graph-enricher`
+PostgreSQL consumer for MusicBrainz artists, labels, release groups and releases, with their relationships and external links. `musicbrainz-graph-enricher`
 consumes the same fanout exchanges for graph enrichment; neither consumer is upstream of
 the other.
 
