@@ -339,6 +339,6 @@ repository exposes the loader health endpoint on port `8002` (override with `HEA
 curl --fail http://localhost:8002/health
 ```
 
-Use `message_counts`, `active_consumers`, `completed_files`, and `current_task` in the
+Use `message_counts`, `active_consumers`, `completed_files`, `retrying_messages`, and `current_task` in the
 response to distinguish active, draining, idle, and stuck states. The deployment
 repository owns the exact Compose commands and service wiring.

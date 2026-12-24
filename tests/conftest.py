@@ -142,6 +142,8 @@ def reset_cancellation_failure(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(service, "consumer_cancellation_failed", False)
     monkeypatch.setattr(service, "consumer_cancel_tasks", {})
+    monkeypatch.setattr(service, "retrying_keys", {data_type: set() for data_type in service.MUSICBRAINZ_DATA_TYPES})
+    monkeypatch.setattr(service, "last_retry_error_type", None)
 
 
 @pytest_asyncio.fixture(autouse=True)

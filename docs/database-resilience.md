@@ -137,7 +137,10 @@ parked-message decision.
 
 Port `8002` (`HEALTH_PORT`) reports `starting` before the PostgreSQL pool exists, `unhealthy` for a
 detected stuck state, and `healthy` once the pool is available and consumer state is
-consistent. Connection strings and credentials are never returned or logged.
+consistent. Messages looping in retry do not change `status`: the HTTP healthcheck turns any status
+other than `healthy` into a 503, and an orchestrator may restart the container on it, which would not
+help a database outage. They show in `retrying_messages` (a count per stream), `last_error_type` (the
+exception class name only) and `current_task` (`Retrying N messages`). Connection strings and credentials are never returned or logged.
 
 For capacity rationale and the prior pool-exhaustion diagnosis, see
 [PostgreSQL connection-budget analysis](postgres-pool-exhaustion-analysis.md).

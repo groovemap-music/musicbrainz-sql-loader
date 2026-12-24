@@ -132,6 +132,15 @@ streams.
   "status": "healthy",
   "service": "musicbrainz-sql-loader",
   "active_consumers": ["artists", "labels"],
+  "retrying_messages": {"artists": 0, "labels": 0, "release-groups": 0, "releases": 0},
+  "last_error_type": null,
   "completed_files": ["release-groups", "releases"]
 }
 ```
+
+`retrying_messages` counts, per stream, the messages that failed on a database outage and are waiting
+to be requeued; the count drops when a message succeeds or is dead-lettered. While any message is
+retrying and no record was written in the last ten seconds, `current_task` reads `Retrying N messages`
+instead of `Idle - waiting for messages`. `last_error_type` is the exception class name of the latest
+retry (never its message, which can carry record data or connection details) and is `null` once
+nothing is retrying.

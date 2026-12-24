@@ -445,6 +445,12 @@ class _MusicBrainzFailureClassifier:
         self._handouts = handouts
         # The record this delivery carries, set by `_handle_data_message` once the id is known.
         self.record_id: str | None = None
+        # Identifies a delivery with no record id (a signal) in the retry tally.
+        self.message_key: str = f"{data_type}-signal"
+
+    @property
+    def retry_key(self) -> str:
+        return self.record_id or self.message_key
 
     def __call__(self, error: BaseException) -> FailureKind:
         kind = self._classify(error)
@@ -457,6 +463,8 @@ class _MusicBrainzFailureClassifier:
                 error=str(error),
             )
             kind = FailureKind.DETERMINISTIC
+        if kind is FailureKind.TRANSIENT:
+            _mark_retrying(self._data_type, self.retry_key, type(error).__name__)
         self._tell_the_purge(error, kind)
         return kind
 
@@ -530,6 +538,34 @@ last_message_time = {
     "releases": 0.0,
 }
 completed_files: set[str] = set()
+
+# Deliveries that failed transiently and are waiting out a requeue, per stream. Each entry is
+# the record id (or, for a signal without one, the broker message id), so a message that fails
+# again on every redelivery counts once. Surfaced by `get_health_data`.
+retrying_keys: dict[str, set[str]] = {data_type: set() for data_type in MUSICBRAINZ_DATA_TYPES}
+# Exception class name of the most recent requeue; never its message, which can hold record
+# data or connection details. Reset when no message is retrying any more.
+last_retry_error_type: str | None = None
+
+
+def _retrying_counts() -> dict[str, int]:
+    return {data_type: len(keys) for data_type, keys in retrying_keys.items()}
+
+
+def _mark_retrying(data_type: str, key: str, error_type: str) -> None:
+    """Count a delivery as retrying from the moment its failure is classified, backoff included."""
+    global last_retry_error_type
+    retrying_keys.setdefault(data_type, set()).add(key)
+    last_retry_error_type = error_type
+
+
+def _clear_retrying(data_type: str, key: str) -> None:
+    """Drop a delivery that succeeded or was dead-lettered; forget the error once none retry."""
+    global last_retry_error_type
+    retrying_keys.setdefault(data_type, set()).discard(key)
+    if not any(retrying_keys.values()):
+        last_retry_error_type = None
+
 
 # Paces every requeue, because nothing else does: RabbitMQ 4.3.5 and 4.4.0 do not spend
 # x-delivery-limit on nack(requeue=True), so a nacked message comes straight back forever.
@@ -633,6 +669,11 @@ def get_health_data() -> dict[str, Any]:
     if active_task is None and len(consumer_tags) > 0:
         active_task = "Idle - waiting for messages"
 
+    retrying_messages = _retrying_counts()
+    retrying_total = sum(retrying_messages.values())
+    if retrying_total and active_task is not None and not active_task.startswith("Processing"):
+        active_task = f"Retrying {retrying_total} message{'' if retrying_total == 1 else 's'}"
+
     alarm_types = _consumer_alarm_types(current_time)
     is_stuck = bool(alarm_types)
 
@@ -660,6 +701,8 @@ def get_health_data() -> dict[str, Any]:
         "consumer_cancellation_failed": consumer_cancellation_failed,
         "active_consumers": list(consumer_tags.keys()),
         "consumer_alarm_types": alarm_types,
+        "retrying_messages": retrying_messages,
+        "last_error_type": last_retry_error_type,
         "completed_files": list(completed_files),
         "timestamp": datetime.now(UTC).isoformat(),
     }
@@ -1461,6 +1504,7 @@ async def on_data_message(message: AbstractIncomingMessage, data_type: str) -> D
         destination = "unknown"
 
     classifier = _MusicBrainzFailureClassifier(data_type, _broker_handouts(message))
+    classifier.message_key = str(getattr(message, "message_id", None) or classifier.message_key)
     result = await run_delivery(
         message,
         lambda: _handle_data_message(message, data_type, classifier),
@@ -1483,6 +1527,8 @@ async def on_data_message(message: AbstractIncomingMessage, data_type: str) -> D
         # Written, or dead-lettered with its mark already made above: no longer retrying. A
         # requeued or deferred record keeps its mark until a later delivery settles it.
         stale_row_purge.record_resolved(data_type, classifier.record_id)
+    if result.settlement in (Settlement.ACK, Settlement.REJECT):
+        _clear_retrying(data_type, classifier.retry_key)
     if result.settlement is Settlement.ACK and result.outcome == "processed":
         outage_backoff.reset()
         if data_type in message_counts:
