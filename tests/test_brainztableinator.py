@@ -703,6 +703,18 @@ class TestInsertExternalLinks:
         assert len(params) == 2
 
     @pytest.mark.asyncio
+    async def test_insert_external_links_canonicalizes_release_group_entity_type(self):
+        """A non-canonical 'release_group' is written as 'release-group', the same spelling
+        relationships use, so one entity's links never split across two spellings."""
+        mock_conn, mock_cursor = _make_mock_conn()
+        links = [{"url": "https://example.com", "service": "official homepage"}]
+
+        await _insert_external_links(mock_conn, "rg-mbid-1", "release_group", links)
+
+        row = mock_cursor.executemany.call_args[0][1][0]
+        assert row[1] == "release-group"
+
+    @pytest.mark.asyncio
     async def test_insert_external_links_filters_invalid_rows(self):
         """Links with empty url or service are dropped; an empty batch issues no DB call."""
         mock_conn, mock_cursor = _make_mock_conn()
