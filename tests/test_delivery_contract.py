@@ -395,3 +395,70 @@ async def test_the_wait_really_waits_on_every_call_whatever_failed(error: Except
         started = perf_counter()
         await classifier.wait_before_requeue()
     assert perf_counter() - started >= MIN_PACED_WAIT_S
+
+
+class _KeyedDelivery(StrictDelivery):
+    def __init__(self, body: bytes = VALID_BODY, message_id: str | None = None) -> None:
+        super().__init__(body)
+        self.message_id = message_id
+
+
+def _health_state() -> Any:
+    """Isolate the retry tally and give health a pool so status is not 'starting'."""
+    return (
+        patch.object(service, "shutdown_requested", False),
+        patch.object(service, "retrying_keys", {t: set() for t in service.MUSICBRAINZ_DATA_TYPES}),
+        patch.object(service, "last_retry_error_type", None),
+        patch.object(service, "consumer_tags", dict.fromkeys(service.MUSICBRAINZ_DATA_TYPES, "tag")),
+        patch.object(service, "message_counts", dict.fromkeys(service.MUSICBRAINZ_DATA_TYPES, 0)),
+        patch.object(service, "last_message_time", dict.fromkeys(service.MUSICBRAINZ_DATA_TYPES, 0.0)),
+        patch.object(service.outage_backoff, "wait", AsyncMock()),
+    )
+
+
+@pytest.mark.asyncio
+async def test_health_reports_retrying_messages_and_clears_on_success_and_dead_letter() -> None:
+    pool, _ = _pool()
+    failing = MagicMock()
+    failing.connection.side_effect = OperationalError("password=hunter2 host=db.internal offline")
+    other_id = "650e8400-e29b-41d4-a716-446655440001"
+    body_two = f'{{"id":"{other_id}","name":"Two"}}'.encode()
+    p = _health_state()
+    with p[0], p[1], p[2], p[3], p[4], p[5], p[6], patch.object(service, "connection_pool", failing):
+        idle = service.get_health_data()
+        assert idle["current_task"] == "Idle - waiting for messages"
+        assert idle["retrying_messages"]["artists"] == 0
+        assert idle["last_error_type"] is None
+
+        first, second = _KeyedDelivery(), _KeyedDelivery(body_two)
+        await service.on_data_message(first, "artists")  # type: ignore[arg-type]
+        await service.on_data_message(second, "artists")  # type: ignore[arg-type]
+        # The same record failing again is still one message in retry.
+        await service.on_data_message(_KeyedDelivery(), "artists")  # type: ignore[arg-type]
+
+        health = service.get_health_data()
+        assert health["status"] == "healthy"
+        assert health["current_task"] == "Retrying 2 messages"
+        assert health["retrying_messages"] == {"artists": 2, "labels": 0, "release-groups": 0, "releases": 0}
+        assert health["last_error_type"] == "OperationalError"
+        assert "hunter2" not in repr(health)
+        assert "db.internal" not in repr(health)
+
+        # One succeeds.
+        with patch.object(service, "connection_pool", pool), patch.dict(service.PROCESSORS, {"artists": AsyncMock()}):
+            await service.on_data_message(_KeyedDelivery(), "artists")  # type: ignore[arg-type]
+        service.last_message_time["artists"] = 0.0  # a success within 10 s reads as "Processing"
+        health = service.get_health_data()
+        assert health["retrying_messages"]["artists"] == 1
+        assert health["current_task"] == "Retrying 1 message"
+
+        # The other is dead-lettered once it fails permanently.
+        broken = MagicMock()
+        broken.connection.side_effect = RuntimeError("boom")
+        with patch.object(service, "connection_pool", broken):
+            result = await service.on_data_message(_KeyedDelivery(body_two), "artists")  # type: ignore[arg-type]
+        assert result.settlement is Settlement.REJECT
+        health = service.get_health_data()
+        assert health["retrying_messages"]["artists"] == 0
+        assert health["last_error_type"] is None
+        assert health["current_task"] == "Idle - waiting for messages"

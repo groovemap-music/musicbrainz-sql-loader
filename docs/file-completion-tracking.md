@@ -48,6 +48,7 @@ of pending work, and PostgreSQL upserts are idempotent. The health response expo
 - `message_counts` for successfully acknowledged records;
 - `active_consumers` for streams currently subscribed;
 - `completed_files` for terminal streams;
+- `retrying_messages` for messages waiting out a requeue, per stream, and `last_error_type` for the exception class name of the latest retry;
 - `current_task` and `status`, including stuck-state detection.
 
 The test suite covers duplicate completion events, restart recovery, cancellation timing,
