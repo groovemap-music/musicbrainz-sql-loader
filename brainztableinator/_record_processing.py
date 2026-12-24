@@ -377,7 +377,9 @@ class MusicBrainzRecordProcessor:
         links: list[dict[str, Any]],
     ) -> None:
         canonical_entity_type = _canonical_entity_type(entity_type)
-        rows = [(mbid, entity_type, link.get("url", ""), link.get("service", "")) for link in links if link.get("url") and link.get("service")]
+        rows = [
+            (mbid, canonical_entity_type, link.get("url", ""), link.get("service", "")) for link in links if link.get("url") and link.get("service")
+        ]
         with self._observer.flush(canonical_entity_type) as span:
             if not rows:
                 self._observer.record(canonical_entity_type, 0, 0.0, "skipped")
