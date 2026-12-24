@@ -81,8 +81,8 @@ warning with its new `opened_at`. That stamp is the database's `now()`, so an ex
 running still finds the list not intact and still refuses, while every extraction that begins more
 than the 15-minute clock margin later finds it intact. The guard itself is unchanged. Before this,
 only the purge's own restart at the next `extraction_complete` re-opened the list, after the next
-extraction had begun, so that whole reload could never be intact (lux, 2026-11-30 PostgreSQL 19
-upgrade). The shadow comparison and the not-intact veto log carry `opened_at`: null means the
+extraction had begun, so that whole reload could never be intact (the reference deployment,
+2026-11-30 PostgreSQL 19 upgrade). The shadow comparison and the not-intact veto log carry `opened_at`: null means the
 registry row is gone.
 
 To run the seen-list integration tests before the persistence pin carries `loader_seen`, install a

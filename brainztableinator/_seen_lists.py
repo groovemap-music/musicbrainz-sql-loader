@@ -171,11 +171,11 @@ EXTERNAL_LINK_SEEN_APPEND: Final = (
 # ── The keeper: re-open a list whose registry row a PostgreSQL reset took ────
 #
 # The lists and `loader_seen.lists` are unlogged, so crash recovery, an immediate shutdown, a
-# restore or a botched major upgrade (lux, 2026-11-30) empties them together, and a list with no
-# registry row is never intact. Only the purge's own restart re-opened such a list, at the next
-# extraction_complete, after the next extraction had begun, so that whole reload could never be
-# intact. Re-opened within one interval instead, the list is intact for every extraction that
-# begins more than the clock margin after it.
+# restore or a botched major upgrade (the reference deployment, 2026-11-30) empties them
+# together, and a list with no registry row is never intact. Only the purge's own restart
+# re-opened such a list, at the next extraction_complete, after the next extraction had begun, so
+# that whole reload could never be intact. Re-opened within one interval instead, the list is
+# intact for every extraction that begins more than the clock margin after it.
 #
 # Unlike the Discogs loader, this one needs no in-process record of its re-opens. `StaleChildRowPurge`
 # asks `loader_seen.intact` for every decision and never infers that an earlier delivery already

@@ -247,8 +247,8 @@ and `bump-preview`, and nothing else. `just test-integration`, `just test-admiss
 | Recipe | Contract |
 | --- | --- |
 | `just setup` | Install the frozen development environment. |
-| `just format-check` / `just lint` / `just contract-check` | Run the three source checks independently. |
-| `just source-check` | Run format, lint, and promoted-contract checks together. |
+| `just format-check` / `just lint` / `just contract-check` / `just docs-check` | Run the four source checks independently. `docs-check` fails when the README, changelog, `docs/` or the package source name a private host, tracker id or repository. |
+| `just source-check` | Run format, lint, promoted-contract and public-docs checks together. |
 | `just format` | Apply Ruff formatting and safe lint fixes to the worktree. |
 | `just typecheck` | Type-check the `brainztableinator` package. |
 | `just test` / `just coverage` | Run the same unit and regression suite with coverage; CI uses `coverage`. |

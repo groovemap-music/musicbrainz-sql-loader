@@ -7,7 +7,7 @@ setup:
     just hygiene --fetch
     uv sync --dev --frozen
 
-source-check: format-check lint contract-check (hygiene "--base" "origin/main")
+source-check: format-check lint contract-check docs-check (hygiene "--base" "origin/main")
 
 format-check:
     uv run ruff format --check .
@@ -17,6 +17,10 @@ lint:
 
 contract-check:
     uv run python scripts/check-contracts.py
+
+# Fail when README, CHANGELOG, docs/ or the package source use a private host name, tracker id or repository name.
+docs-check:
+    uv run python scripts/check_public_docs.py
 
 secret-scan:
     gitleaks git --redact --no-banner

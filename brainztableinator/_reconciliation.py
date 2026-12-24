@@ -4,9 +4,9 @@
 every message upserts the child rows its record still carries, and a row whose
 upstream relationship or link was removed simply stops being re-sent. Nothing
 ever deleted it, so the relational graph drifted permanently from
-``musicbrainz-graph-enricher``'s, which prunes by source. The coverage spike
-``gm-database-schema-9c8.2-cypher-coverage.md`` ("Two structural gaps in
-musicbrainz.relationships") is where that divergence was measured.
+``musicbrainz-graph-enricher``'s, which prunes by source. database-schema's
+Cypher-coverage spike ("Two structural gaps in musicbrainz.relationships") is
+where that divergence was measured.
 
 The reconciliation here is the same shape as ``discogs-sql-loader``'s
 ``purge_stale_rows`` (``tableinator/record_persistence.py`` lines 26-112, latched
@@ -270,9 +270,9 @@ async def reconciliation_columns_present(
 
     This loader never issues DDL: ``groovemap-database-schema`` is the only
     repository that does, and ``discogs-sql-loader`` issues none either. The column
-    is being added there by ``gm-database-schema-uvs``; until that lands and this
-    repository's pin is promoted, the probe answers ``False`` and the whole feature
-    stays off, which is why it is a probe and not a migration.
+    comes from there; until the database-schema release this repository pins
+    carries it, the probe answers ``False`` and the whole feature stays off, which
+    is why it is a probe and not a migration.
     """
     missing: list[str] = []
     wrong_type: dict[str, str] = {}

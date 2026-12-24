@@ -125,12 +125,12 @@ the wrong order nothing is lost: the delete-reconciliation stays off and loading
 The broker connection uses heartbeat monitoring and bounded reconnect attempts. Exchanges,
 quorum live queues, dead-letter exchanges, and classic dead-letter queues are durable, matching
 every sibling catalog service. `x-delivery-limit` bounds returns from closed channels and
-connections, not nacks or consumer timeouts, plus the fleet's quorum-queue policy; DLQ bounding is a broker policy tracked separately
-(`gm-deployment-8mb`), not a queue-type change here — RabbitMQ cannot change an existing
+connections, not nacks or consumer timeouts, plus the fleet's quorum-queue policy; DLQ bounding is a broker policy owned by the
+deployment repository, not a queue-type change here — RabbitMQ cannot change an existing
 queue's type in place. Graceful process shutdown cancels subscriptions before closing the
 connection so unsettled records are redelivered once rather than churned. See
 [Release-group starvation incident](musicbrainz-sync.md#release-group-starvation-incident)
-for the consumer-loss diagnosis and the operator bead tracking the DLQ policy and the
+for the consumer-loss diagnosis and the operator steps that remain: the DLQ policy and the
 parked-message decision.
 
 ## Health
