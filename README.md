@@ -223,9 +223,11 @@ just check
 just test-integration
 ```
 
-`just test-integration` runs the delivery/transaction boundary against a pinned disposable
-PostgreSQL container. Set `TEST_DATABASE_URL` to use an already provisioned disposable test
-database instead.
+`just test-integration` runs two scripts: the delivery/transaction boundary against a pinned
+disposable PostgreSQL container, then the shared write admission lane (the same lane as
+`just test-admission-integration`), which also starts a disposable RabbitMQ container. Set
+`TEST_DATABASE_URL` to use an already provisioned disposable test database for the first script
+instead; the admission script always starts its own containers.
 
 `just test-parity` is the one lane that needs a second engine. It feeds the same fixture
 events to this loader's PostgreSQL and to a pinned `musicbrainz-graph-enricher`'s Neo4j,
@@ -233,12 +235,14 @@ then compares the two graphs per edge label against a registry of the difference
 remain and why. It starts and removes both containers itself, and is outside `just check`;
 CI runs it as its own `parity` job on every pull request and push to `main`. See [Cross-store parity with the graph enricher](docs/store-parity.md).
 
-`just test-admission-integration` is the other opt-in lane. It starts disposable RabbitMQ and
-PostgreSQL containers itself and checks that shared write admission stays bounded across
+`just test-admission-integration` runs only the second of those scripts, so it is already part of
+`just test-integration`. It starts disposable RabbitMQ and PostgreSQL containers itself and checks that shared write admission stays bounded across
 cancellation, redelivery, and consumer recovery. See [Database resilience](docs/database-resilience.md#postgresql).
 
-`just check` is credential-free: PostgreSQL and RabbitMQ boundaries are mocked. The
-operator-facing recipe surface is:
+`just check` is credential-free: PostgreSQL and RabbitMQ boundaries are mocked. It runs
+`source-check`, `typecheck`, `coverage`, `secret-scan`, `build`, `install-check`, `license-check`
+and `bump-preview`, and nothing else. `just test-integration`, `just test-admission-integration`,
+`just test-parity` and `just bench-write` are opt-in lanes outside it. The operator-facing recipe surface is:
 
 | Recipe | Contract |
 | --- | --- |
@@ -258,7 +262,7 @@ operator-facing recipe surface is:
 | `just install-check` | Build, then verify the wheel in an isolated environment. |
 | `just license-check` | Verify package metadata and dependency licenses. |
 | `just bump-preview` | Verify the Commitizen version-bump preview. |
-| `just check` | Run every preceding validation capability. |
+| `just check` | Run `source-check`, `typecheck`, `coverage`, `secret-scan`, `build`, `install-check`, `license-check` and `bump-preview`; not the opt-in lanes above. |
 | `just audit` | Run the separate network-backed vulnerability audit. |
 | `just prepare-runtime-wheel` | Stage the hash-pinned requirements and first-party wheels for an image build. |
 | `just image` | Stage the locked dependencies, build the local image, and check its installed set against `uv.lock`. |
