@@ -39,10 +39,35 @@ their own approval.
 
 ## Publication hygiene
 
-`just hygiene` is a repository extension: the recipe from automation's
-[Run publication hygiene locally](https://github.com/groovemap-music/automation/blob/main/docs/interfaces.md#run-publication-hygiene-locally),
-copied unchanged. It runs the scanner CI runs, at the commit `.github/workflows/ci.yml` pins
-`reusable-ci.yml` to. `just setup` fetches that script (`just hygiene --fetch`) into the Git
-directory; `just check` runs it offline over the worktree and every commit not on `origin/main`
-(`just hygiene --base origin/main`). After a pin change, run `just setup` again; until then the
-recipe exits 2.
+`just hygiene` is a repository extension: automation's
+[Run publication hygiene locally](https://github.com/groovemap-music/automation/blob/main/docs/interfaces.md#run-publication-hygiene-locally)
+recipe, with one change: the pin is read, and verified, by `scripts/check_automation_pin.py` instead of a `sed` line.
+It runs the scanner CI runs, at the commit `.github/workflows/ci.yml` pins `reusable-ci.yml` to. `just setup`
+fetches that script (`just hygiene --fetch`) into the Git directory, after the verifier has confirmed the pin is the
+commit its release tag names; `just check` runs it offline over the worktree and every commit not on `origin/main`
+(`just hygiene --base origin/main`). After a pin change, run `just setup` again; until then the recipe exits 2.
+
+## Automation pins
+
+Every `groovemap-music/automation` reference under `.github/workflows` reads exactly
+`uses: groovemap-music/automation/.github/workflows/<file>.yml@<40 lowercase hex> # vX.Y.Z`, so Dependabot can move it
+release by release. The SHA is not asserted anywhere in the repository, so a Dependabot bump needs no test edit. See
+[Verifying that a pin is the release it names](https://github.com/groovemap-music/automation/blob/main/docs/interfaces.md).
+
+`scripts/check_automation_pin.py` guards the pins and fails closed:
+
+- Offline (`just automation-pin-shape`, part of `just check`): any line that names the repository in another shape is an
+  error, and so are a backslash, a bare CR, control characters or Unicode line separators in a workflow file, and quoted,
+  flow, anchored or `?`-key `uses:` syntax. Workflow files cannot hold backslashes, even in `run:` bodies.
+- With the network (`just automation-pin`, and `just hygiene --fetch`): `git ls-remote` on the automation repository's own
+  tag refs must show the pinned SHA as the commit `# vX.Y.Z` peels to (the `^{}` line for an annotated tag, the tag line
+  for a lightweight one). A missing tag fails. The SHA itself is never resolved, which would also resolve fork commits.
+  The hygiene script is fetched only at a verified SHA.
+
+CI runs the network check as its own caller-owned job, **Automation pin**, next to the reusable `required` job: plain
+`runs-on`, `contents: read`, no secrets, only `actions/checkout` with `persist-credentials: false`, and the runner's own
+`python3`. Nothing goes through `check-command` or `setup-command`. `.github/workflows/` and the verifier have explicit
+`.github/CODEOWNERS` entries.
+
+**Operator action:** add `Automation pin` to the required status checks of the repository ruleset. Until then the job runs
+but does not block a merge.
