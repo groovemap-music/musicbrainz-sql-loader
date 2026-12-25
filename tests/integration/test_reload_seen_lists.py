@@ -228,7 +228,12 @@ async def _row_versions(pool: AsyncPostgreSQLPool) -> dict[str, set[tuple[str, s
 
 
 async def _opened_at(pool: AsyncPostgreSQLPool) -> dict[str, datetime]:
-    rows = await _execute(pool, "SELECT data_type, opened_at FROM loader_seen.lists WHERE loader = 'musicbrainz'")
+    """When each child list last started. The entity lists, where the schema has them, are
+    ``test_entity_reconciliation.py``'s: a purge built without them never starts them."""
+    rows = await _execute(
+        pool,
+        "SELECT data_type, opened_at FROM loader_seen.lists WHERE loader = 'musicbrainz' AND data_type IN ('relationships', 'external_links')",
+    )
     return {row[0]: row[1] for row in rows}
 
 

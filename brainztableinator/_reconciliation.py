@@ -1,4 +1,4 @@
-"""Delete-reconciliation for the MusicBrainz child-row tables.
+"""Delete-reconciliation for the MusicBrainz child-row tables and, in seen mode, the entity tables.
 
 ``musicbrainz.relationships`` and ``musicbrainz.external_links`` were append-only:
 every message upserts the child rows its record still carries, and a row whose
@@ -68,6 +68,26 @@ A long-lived loader sees more than one extraction. Each signal carrying a newer
 ``started_at`` re-latches: the accumulated signals are dropped and collection
 starts again for the new boundary, so a later extraction's first signal cannot
 re-fire the previous extraction's purge.
+
+The entity tables
+-----------------
+An artist, label, release group or release that a dump no longer carries (MusicBrainz merges
+and removes entities every month) is removed too, but only from its seen list: the entity
+upserts never rewrite an unchanged row, so ``updated_at`` cannot say an entity is still
+upstream. The four entity lists, ``loader_seen.musicbrainz_<kind>``, are appended to on every
+path a record takes, so in seen mode the purge deletes ``loader_seen.musicbrainz_<kind>_stale``
+under the same cap, in the same transaction as the child rows. Each deleted row with a Discogs
+link files a ``link_removed`` event in the same statement, and a deleted release takes its
+``graph.issued_on`` range unless another live release names the same Discogs release.
+
+Because every accepted record appends its MBID, the entity lists give the one guard the child
+lists cannot: their distinct keys since the boundary are held against the producer's
+``record_counts`` (:data:`~brainztableinator._seen_lists.DEFAULT_SEEN_MIN_FRACTION`). A list that
+falls short belongs to an extraction this loader did not see whole -- a resumed extraction,
+whose earlier session appended before the boundary; a queue emptied part-way; a database clock
+behind the extractor's -- and the whole purge is vetoed, child rows included, since the
+records that never appended never refreshed their relationships either. Shadow mode only logs
+what seen mode would delete; touch mode never purges an entity.
 
 What this purge assumes, and what it does not check
 ---------------------------------------------------
@@ -151,7 +171,17 @@ from typing import TYPE_CHECKING, Any
 from common import DatabaseUnavailableError
 from psycopg import sql
 
-from brainztableinator._seen_lists import SEEN_LIST_DATA_TYPES, SEEN_LIST_LOADER, ReloadMode, seen_list_relation
+from brainztableinator._purge_veto import extraction_key
+from brainztableinator._record_processing import MEDIA_SOURCE
+from brainztableinator._seen_lists import (
+    DEFAULT_SEEN_MIN_FRACTION,
+    ENTITY_SEEN_LISTS,
+    SEEN_LIST_DATA_TYPES,
+    SEEN_LIST_LOADER,
+    EntitySeenList,
+    ReloadMode,
+    seen_list_relation,
+)
 from brainztableinator.queue_names import MUSICBRAINZ_DATA_TYPES
 
 
@@ -216,6 +246,39 @@ _SEEN_SHADOW = sql.SQL(
 _SEEN_STALE_INTO = sql.SQL("CREATE TEMP TABLE {stale} ON COMMIT DROP AS SELECT id FROM {function}(%s)")
 _SEEN_STALE_COUNT = sql.SQL("SELECT count(*) FROM {stale}")
 _SEEN_DELETE = sql.SQL("DELETE FROM {table} WHERE id IN (SELECT id FROM {stale})")
+
+# The entity purge. The stale set is computed once into a
+# temporary table, as for the child lists, and analyzed, because the deletes below join it. The
+# delete returns each removed row's Discogs link, and the same statement files a `link_removed`
+# event for every row that had one, so a removed entity's link leaves the identity ledger with the
+# row: the event commits or rolls back with the delete. The parameters are the event's
+# `entity_kind`, then its `source_ref`: the extraction whose dump no longer had the entity.
+# `ON CONFLICT ... DO NOTHING` is the schema's rerun guard, as for the load's own events.
+_ENTITY_STALE_INTO = sql.SQL("CREATE TEMP TABLE {stale} ON COMMIT DROP AS SELECT mbid FROM {function}(%s)")
+_ANALYZE = sql.SQL("ANALYZE {stale}")
+_ENTITY_DELETE = sql.SQL(
+    "WITH gone AS (DELETE FROM {table} AS t WHERE t.mbid IN (SELECT mbid FROM {stale}) RETURNING t.mbid, t.{link} AS link), "
+    "events AS (INSERT INTO public.identity_link_events "
+    "(provider, entity_kind, external_id, event, discogs_id_before, discogs_id_after, event_at, dated_from, source_ref) "
+    "SELECT 'musicbrainz', %s, gone.mbid::text, 'link_removed', gone.link, NULL, NOW(), 'groovemap_load', %s "
+    "FROM gone WHERE gone.link IS NOT NULL "
+    "ON CONFLICT ON CONSTRAINT identity_link_events_idempotence_key DO NOTHING RETURNING 1) "
+    "SELECT (SELECT count(*) FROM gone), (SELECT count(*) FROM events)"
+)
+# A removed release takes its half of `graph.issued_on` with it, as a reload of a release that
+# names no medium prunes the range to nothing: the edges are keyed on the Discogs release the row
+# named, under this loader's `source`, and the schema's projection of the stored media would no
+# longer produce them. Two MusicBrainz releases can name one Discogs release, so a range a
+# surviving release still names is kept: that release writes it at every reload. Runs before the
+# release delete, while the removed rows can still be read. The parameter is the media source.
+_RELEASE_MEDIA_PRUNE = sql.SQL(
+    "DELETE FROM graph.issued_on AS e "
+    "USING (SELECT DISTINCT r.discogs_release_id FROM musicbrainz.releases AS r JOIN {stale} AS s ON s.mbid = r.mbid "
+    "WHERE r.discogs_release_id IS NOT NULL) AS d "
+    "WHERE e.source = %s AND e.release_id = d.discogs_release_id::text "
+    "AND NOT EXISTS (SELECT 1 FROM musicbrainz.releases AS live WHERE live.discogs_release_id = d.discogs_release_id "
+    "AND NOT EXISTS (SELECT 1 FROM {stale} AS gone WHERE gone.mbid = live.mbid))"
+)
 
 _SHADOW_COLUMNS = (
     "intact",
@@ -327,9 +390,16 @@ class StaleChildRowPurge:
         expected_data_types: Sequence[str] = tuple(MUSICBRAINZ_DATA_TYPES),
         admission: WriteAdmission | None = None,
         mode: ReloadMode = ReloadMode.TOUCH,
+        entity_lists: bool = False,
+        min_seen_fraction: float = DEFAULT_SEEN_MIN_FRACTION,
     ) -> None:
         self._connection_pool = connection_pool
         self._mode = mode
+        # The entity tables are reconciled only from their own seen lists, so only in a mode that
+        # appends, and only once the startup probe has found all four. See `_seen_lists`.
+        self._entities: tuple[EntitySeenList, ...] = tuple(ENTITY_SEEN_LISTS.values()) if entity_lists and mode.appends else ()
+        self._min_seen_fraction = min_seen_fraction
+        self._version: str | None = None
         self._lost_lists: tuple[str, ...] = ()
         self._admission = admission
         self._logger = logger
@@ -348,8 +418,25 @@ class StaleChildRowPurge:
         return self._mode
 
     @property
+    def entity_tables(self) -> tuple[str, ...]:
+        """The entity tables this purge reconciles from their seen lists; empty when it reconciles none."""
+        return tuple(entity.qualified for entity in self._entities)
+
+    def _list_data_types(self) -> tuple[str, ...]:
+        """Every seen list this purge decides by, starts, and checks: the child lists, then the entity lists."""
+        return (*(_seen_data_type(table) for _schema, table in self._tables), *(entity.data_type for entity in self._entities))
+
+    @property
+    def list_data_types(self) -> tuple[str, ...]:
+        """The data types of every seen list this purge uses, for the keeper to re-open."""
+        return self._list_data_types()
+
+    @property
     def lost_lists(self) -> tuple[str, ...]:
-        """The seen lists the last seen-mode decision found not intact, so it purged nothing.
+        """The seen lists the last seen-mode decision could not trust, so it purged nothing.
+
+        Not intact for the extraction, or, for an entity list, holding fewer MBIDs than the
+        guard requires of the extractor's ``record_counts``.
 
         The caller records them in ``purge_vetoed``, like a dead-letter veto, so the
         consecutive-veto alert counts an extraction a crash or a late list start kept from
@@ -467,7 +554,9 @@ class StaleChildRowPurge:
                 )
             self._boundary = started_at
             self._signals.clear()
+            self._version = None
 
+        self._version = self._version or extraction_key({"version": message.get("version")})
         record_counts = message.get("record_counts")
         count = record_counts.get(data_type) if isinstance(record_counts, dict) else None
         self._signals[data_type] = count if isinstance(count, int) else None
@@ -565,13 +654,14 @@ class StaleChildRowPurge:
         boundary = self._boundary
         self._lost_lists = ()
         deleted: dict[str, int] = {}
+        link_events: dict[str, int] = {}
 
         async def reconcile(cursor: Any) -> None:
             if self._mode is ReloadMode.SEEN:
                 lost = await self._lists_not_intact(cursor, boundary)
                 if lost:
                     self._lost_lists = lost
-                    statuses = {table: await self._list_status(cursor, table, boundary) for _schema, table in self._tables}
+                    statuses = {data_type: await self._list_status(cursor, data_type, boundary) for data_type in self._list_data_types()}
                     self._logger.error(
                         f"🛡️ Skipping MusicBrainz delete-reconciliation — seen lists not intact for this extraction: {', '.join(lost)} "
                         "(emptied by a crash, or started after the extraction began); vetoed like a dead letter",
@@ -579,7 +669,21 @@ class StaleChildRowPurge:
                         boundary=boundary.isoformat() if boundary else None,
                         # When each list was last started, null when its registry row is gone. `intact`
                         # needs it at least the clock margin before the boundary.
-                        opened_at={table: status.get("opened_at") for table, status in statuses.items()},
+                        opened_at={data_type: status.get("opened_at") for data_type, status in statuses.items()},
+                    )
+                    await self._start_lists(cursor)
+                    return
+                short = await self._short_entity_lists(cursor, boundary)
+                if short:
+                    self._lost_lists = tuple(seen_list_relation(data_type) for data_type in short)
+                    self._logger.error(
+                        f"🛡️ Skipping MusicBrainz delete-reconciliation — entity seen lists hold fewer MBIDs than the extractor sent: "
+                        f"{', '.join(self._lost_lists)} (a resumed extraction, a queue emptied part-way, or a database clock behind the "
+                        "extractor's); vetoed like a dead letter",
+                        lost=list(self._lost_lists),
+                        boundary=boundary.isoformat() if boundary else None,
+                        min_seen_fraction=self._min_seen_fraction,
+                        lists=short,
                     )
                     await self._start_lists(cursor)
                     return
@@ -590,6 +694,11 @@ class StaleChildRowPurge:
                     deleted[_qualified(schema, table)] = await self._purge_table_seen(cursor, schema, table, boundary)
                 else:
                     deleted[_qualified(schema, table)] = await self._purge_table(cursor, schema, table, boundary)
+            for entity in self._entities:
+                if self._mode is ReloadMode.SHADOW:
+                    await self._log_entity_shadow(cursor, entity, boundary)
+                elif self._mode is ReloadMode.SEEN:
+                    deleted[entity.qualified], link_events[entity.qualified] = await self._purge_entity_seen(cursor, entity, boundary)
             if self._mode is ReloadMode.SHADOW:
                 await self._isolated(cursor, "restart the seen lists", self._start_lists)
             elif self._mode is ReloadMode.SEEN:
@@ -611,6 +720,7 @@ class StaleChildRowPurge:
             reload_mode=self._mode.value,
             deleted=deleted,
             total_deleted=sum(deleted.values()),
+            link_removed_events=link_events,
         )
         return deleted
 
@@ -639,27 +749,52 @@ class StaleChildRowPurge:
             self._logger.error(f"❌ Shadow mode could not {action}; the touch purge is unaffected", error=str(error))
 
     async def _start_lists(self, cursor: Any) -> None:
-        """Empty both seen lists and stamp when they started, in the caller's transaction."""
-        for _schema, table in self._tables:
-            await cursor.execute(_SEEN_START, (SEEN_LIST_LOADER, _seen_data_type(table)))
+        """Empty every seen list and stamp when it started, in the caller's transaction."""
+        for data_type in self._list_data_types():
+            await cursor.execute(_SEEN_START, (SEEN_LIST_LOADER, data_type))
         self._logger.info(
             "🔄 Restarted the reload seen lists for the next extraction",
-            lists=[seen_list_relation(_seen_data_type(table)) for _schema, table in self._tables],
+            lists=[seen_list_relation(data_type) for data_type in self._list_data_types()],
         )
 
     async def _lists_not_intact(self, cursor: Any, boundary: Any) -> tuple[str, ...]:
         """Return the seen lists that do not hold every key appended since ``boundary``."""
         lost: list[str] = []
-        for _schema, table in self._tables:
-            await cursor.execute(_SEEN_INTACT, (SEEN_LIST_LOADER, _seen_data_type(table), boundary))
+        for data_type in self._list_data_types():
+            await cursor.execute(_SEEN_INTACT, (SEEN_LIST_LOADER, data_type, boundary))
             row = await cursor.fetchone()
             if not (row and row[0]):
-                lost.append(seen_list_relation(_seen_data_type(table)))
+                lost.append(seen_list_relation(data_type))
         return tuple(lost)
 
-    async def _list_status(self, cursor: Any, table: str, boundary: Any) -> dict[str, Any]:
+    def _required_keys(self, entity: EntitySeenList) -> tuple[int | None, float | None]:
+        """Return the extractor's record count for an entity's type, and the distinct MBIDs its list must hold."""
+        record_count = self._signals.get(entity.record_type)
+        if record_count is None:
+            return None, None
+        return record_count, self._min_seen_fraction * record_count
+
+    async def _short_entity_lists(self, cursor: Any, boundary: Any) -> dict[str, dict[str, Any]]:
+        """Return the entity lists holding fewer distinct MBIDs than the guard requires, with their counts.
+
+        Every record the extractor sent for a type appends its MBID once it is processed, on
+        every path, so a list that falls short belongs to an extraction this loader did not see
+        whole, and an entity row missing from it may still be upstream. The shortfall vetoes the
+        whole purge, child tables included: the records that did not append did not append their
+        relationships and external links either. A type with no count is vetoed before this.
+        """
+        short: dict[str, dict[str, Any]] = {}
+        for entity in self._entities:
+            record_count, required = self._required_keys(entity)
+            status = await self._list_status(cursor, entity.data_type, boundary)
+            seen_keys = status.get("seen_keys")
+            if record_count is None or required is None or not isinstance(seen_keys, int) or seen_keys < required:
+                short[entity.data_type] = {"seen_keys": seen_keys, "record_count": record_count, "required": required}
+        return short
+
+    async def _list_status(self, cursor: Any, data_type: str, boundary: Any) -> dict[str, Any]:
         """Return when one list started, whether it is intact, and its distinct keys since ``boundary``."""
-        await cursor.execute(_SEEN_STATUS, (SEEN_LIST_LOADER, _seen_data_type(table), boundary))
+        await cursor.execute(_SEEN_STATUS, (SEEN_LIST_LOADER, data_type, boundary))
         row = await cursor.fetchone()
         if not row:
             return {}
@@ -684,7 +819,7 @@ class StaleChildRowPurge:
             for sample in ("refreshed_not_seen_sample", "seen_not_refreshed_sample"):
                 if shadow.get(sample) is not None:
                     shadow[sample] = list(shadow[sample])
-            status = await self._list_status(cursor, table, boundary)
+            status = await self._list_status(cursor, _seen_data_type(table), boundary)
             matches = bool(shadow.get("intact")) and shadow.get("refreshed_not_seen") == 0 and shadow.get("touch_purge") == shadow.get("seen_purge")
             log = self._logger.info if matches else self._logger.warning
             log(
@@ -699,6 +834,122 @@ class StaleChildRowPurge:
             )
 
         await self._isolated(cursor, f"compare the musicbrainz.{table} purge sets", compare)
+
+    async def _log_entity_shadow(self, cursor: Any, entity: EntitySeenList, boundary: Any) -> None:
+        """Log what the seen purge would delete from one entity table, and whether its guard would pass.
+
+        Shadow mode purges no entity: the touch purge has nothing to delete them by, because an
+        unchanged entity row is never rewritten. ``touch_purge`` is therefore every unchanged row
+        and is not compared. The switch needs, on every entity list, ``intact``,
+        ``refreshed_not_seen = 0`` (no row the extraction wrote is missing from its list) and
+        ``seen_keys`` meeting the guard; ``seen_purge`` is what seen mode would delete.
+        """
+
+        async def compare(cursor: Any) -> None:
+            await cursor.execute(  # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+                _SEEN_SHADOW.format(function=sql.Identifier("loader_seen", f"{SEEN_LIST_LOADER}_{entity.data_type}_shadow")),
+                (boundary,),
+            )
+            row = await cursor.fetchone()
+            shadow = dict(zip(_SHADOW_COLUMNS, row, strict=True)) if row else {}
+            for sample in ("refreshed_not_seen_sample", "seen_not_refreshed_sample"):
+                if shadow.get(sample) is not None:
+                    shadow[sample] = [str(mbid) for mbid in shadow[sample]]
+            shadow.pop("touch_purge", None)
+            status = await self._list_status(cursor, entity.data_type, boundary)
+            record_count, required = self._required_keys(entity)
+            seen_keys = status.get("seen_keys")
+            guard = required is not None and isinstance(seen_keys, int) and seen_keys >= required
+            matches = bool(shadow.get("intact")) and shadow.get("refreshed_not_seen") == 0 and guard
+            log = self._logger.info if matches else self._logger.warning
+            log(
+                f"🔍 Seen-list shadow for {entity.qualified}: "
+                f"{'seen mode would purge it safely' if matches else 'seen mode would not trust this list'}",
+                table=entity.qualified,
+                seen_list=entity.relation,
+                boundary=boundary.isoformat() if boundary else None,
+                matches=matches,
+                record_count=record_count,
+                guard_passes=guard,
+                status=status,
+                **shadow,
+            )
+
+        await self._isolated(cursor, f"compare the {entity.qualified} purge set", compare)
+
+    async def _purge_entity_seen(self, cursor: Any, entity: EntitySeenList, boundary: Any) -> tuple[int, int]:
+        """Delete one entity table's rows the extraction did not see, with their Discogs links' removal events.
+
+        Returns the rows deleted and the ``link_removed`` events filed. Refuses at the
+        delete-fraction cap, like the child tables. A removed release also takes its
+        ``graph.issued_on`` range with it (``_RELEASE_MEDIA_PRUNE``).
+        """
+        identifier = sql.Identifier("musicbrainz", entity.table)
+        stale = sql.Identifier(f"stale_{entity.table}")
+
+        await cursor.execute(  # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+            _COUNT_ALL.format(table=identifier)
+        )
+        total_row = await cursor.fetchone()
+        total_count = total_row[0] if total_row else 0
+        status = await self._list_status(cursor, entity.data_type, boundary)
+        if total_count == 0:
+            self._logger.info(f"✅ No {entity.qualified} rows to reconcile (table empty)", table=entity.qualified, status=status)
+            return 0, 0
+
+        await cursor.execute(  # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+            _ENTITY_STALE_INTO.format(stale=stale, function=sql.Identifier("loader_seen", f"{SEEN_LIST_LOADER}_{entity.data_type}_stale")),
+            (boundary,),
+        )
+        await cursor.execute(  # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+            _SEEN_STALE_COUNT.format(stale=stale)
+        )
+        stale_row = await cursor.fetchone()
+        stale_count = stale_row[0] if stale_row else 0
+        if stale_count == 0:
+            self._logger.info(f"✅ No stale {entity.qualified} rows to reconcile", table=entity.qualified, status=status)
+            return 0, 0
+
+        delete_fraction = stale_count / total_count
+        if delete_fraction >= self._max_delete_fraction:
+            self._logger.error(
+                f"🛡️ Refusing to reconcile {stale_count}/{total_count} {entity.qualified} rows "
+                f"({delete_fraction:.1%} of table) — exceeds safety cap, likely a partial extraction "
+                f"or a seen list that lost keys, rather than an upstream deletion",
+                table=entity.qualified,
+                stale=stale_count,
+                total=total_count,
+                fraction=round(delete_fraction, 4),
+                cap=self._max_delete_fraction,
+                status=status,
+            )
+            return 0, 0
+
+        await cursor.execute(  # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+            _ANALYZE.format(stale=stale)
+        )
+        if entity.entity == "release":
+            await cursor.execute(  # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+                _RELEASE_MEDIA_PRUNE.format(stale=stale),
+                (MEDIA_SOURCE,),
+            )
+        source_ref = self._version or (boundary.isoformat() if boundary else "unversioned")
+        await cursor.execute(  # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+            _ENTITY_DELETE.format(table=identifier, stale=stale, link=sql.Identifier(entity.link_column)),
+            (entity.entity_kind, source_ref),
+        )
+        counts = await cursor.fetchone()
+        deleted_count, events = (int(counts[0]), int(counts[1])) if counts else (0, 0)
+        self._logger.info(
+            f"🧹 Reconciled {deleted_count} {entity.qualified} rows deleted or merged upstream (older than the extraction and not in its seen list)",
+            table=entity.qualified,
+            deleted=deleted_count,
+            link_removed_events=events,
+            total=total_count,
+            source_ref=source_ref,
+            status=status,
+        )
+        return deleted_count, events
 
     async def _purge_table_seen(self, cursor: Any, schema: str, table: str, boundary: Any) -> int:
         """Delete one table's rows the extraction did not see, refusing at the delete-fraction cap.
@@ -716,7 +967,7 @@ class StaleChildRowPurge:
         )
         total_row = await cursor.fetchone()
         total_count = total_row[0] if total_row else 0
-        status = await self._list_status(cursor, table, boundary)
+        status = await self._list_status(cursor, _seen_data_type(table), boundary)
         if total_count == 0:
             self._logger.info(f"✅ No {qualified} rows to reconcile (table empty)", table=qualified, status=status)
             return 0

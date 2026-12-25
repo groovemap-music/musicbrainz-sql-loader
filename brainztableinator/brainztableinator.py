@@ -58,7 +58,7 @@ from brainztableinator._purge_veto import (
 )
 from brainztableinator._reconciliation import StaleChildRowPurge, reconciliation_columns_present
 from brainztableinator._record_processing import MusicBrainzRecordProcessor, json_type_name, malformed_child_rows
-from brainztableinator._seen_lists import reopen_lost_lists, resolve_reload_mode
+from brainztableinator._seen_lists import entity_seen_lists_present, reopen_lost_lists, resolve_reload_mode
 from brainztableinator.config import MusicBrainzSQLLoaderConfig
 from brainztableinator.queue_names import (
     AMQP_EXCHANGE_TYPE,
@@ -1235,7 +1235,7 @@ async def keep_seen_lists() -> list[str]:
         return []
     try:
         async with admission.slot():
-            return await reopen_lost_lists(pool, logger)
+            return await reopen_lost_lists(pool, logger, purge.list_data_types)
     except Exception as error:
         logger.error("❌ Could not check the seen lists' registry", error_type=type(error).__name__)
         return []
@@ -1298,7 +1298,7 @@ async def _report_purge_vetoes() -> None:
 
 
 async def _reconcile_deleted_child_rows(data_type: str, data: dict[str, Any]) -> bool:
-    """Reconcile the child-row tables once every entity type has signalled completion.
+    """Reconcile the child-row tables, and in seen mode the entity tables, once every entity type has signalled completion.
 
     ``musicbrainz.relationships`` and ``musicbrainz.external_links`` are written by all
     four entity kinds, so the purge cannot fire on the first ``extraction_complete`` —
@@ -1788,7 +1788,19 @@ async def main() -> None:
                 # loader can ship before the schema that carries them. See `_seen_lists`.
                 reload_mode = await resolve_reload_mode(connection_pool, logger, config.reload_mode)
                 _persistence_writer.set_reload_mode(reload_mode)
-                stale_row_purge = StaleChildRowPurge(connection_pool, logger, admission=write_admission, mode=reload_mode)
+                # The entity tables have lists of their own, probed apart: without them, entities
+                # deleted upstream stay, as before. With them, they are appended in shadow and
+                # seen modes and purged in seen mode. See `_seen_lists`.
+                entity_lists = await entity_seen_lists_present(connection_pool, logger, reload_mode)
+                _persistence_writer.set_entity_seen_lists(entity_lists)
+                stale_row_purge = StaleChildRowPurge(
+                    connection_pool,
+                    logger,
+                    admission=write_admission,
+                    mode=reload_mode,
+                    entity_lists=entity_lists,
+                    min_seen_fraction=config.seen_min_fraction,
+                )
                 # The gauge lives in this process, so a restart must not read as the problem going away.
                 await _report_purge_vetoes()
                 # A reset while this service was down is repaired now, before any extraction is

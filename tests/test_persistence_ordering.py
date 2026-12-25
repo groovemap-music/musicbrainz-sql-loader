@@ -188,6 +188,7 @@ def _writer(stored: str | None) -> MagicMock:
     for operation in WRITE_OPERATIONS:
         setattr(writer, operation, AsyncMock())
     writer.lock_record = AsyncMock()
+    writer.mark_entity_seen = AsyncMock()
     writer.newer_stored_version = AsyncMock(return_value=stored)
     return writer
 

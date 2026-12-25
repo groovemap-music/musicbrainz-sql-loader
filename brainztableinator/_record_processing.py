@@ -412,6 +412,9 @@ class MusicBrainzRecordProcessor:
         stored = await self._writer.newer_stored_version(conn, entity, mbid, dump_version)
         if stored is None:
             return False
+        # Refused, but still upstream: a newer dump wrote the row. Its sighting keeps the entity
+        # out of the purge and counts toward the list's guard against `record_counts`.
+        await self._writer.mark_entity_seen(conn, entity, mbid)
         logger.info(
             "⏭️ Skipped a record older than the stored row",
             entity=entity,

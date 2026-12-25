@@ -79,6 +79,7 @@ async def test_the_processor_hands_the_record_s_source_reference_to_the_writer(m
     for name in ("upsert_artist", "insert_relationships", "insert_external_links"):
         setattr(writer, name, AsyncMock())
     writer.lock_record = AsyncMock()
+    writer.mark_entity_seen = AsyncMock()
     writer.newer_stored_version = AsyncMock(return_value=None)
     observer = MagicMock()
     processor = MusicBrainzRecordProcessor(writer, observer, MagicMock())
