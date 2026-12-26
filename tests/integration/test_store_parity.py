@@ -71,7 +71,7 @@ import pytest_asyncio
 import structlog
 from common import AsyncPostgreSQLPool, Settlement, WriteAdmission
 from groovemap_schema.postgres import create_postgres_schema
-from orjson import dumps
+from meteorjson import dumps
 from psycopg.conninfo import conninfo_to_dict
 
 import brainztableinator.brainztableinator as loader

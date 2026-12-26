@@ -1,1 +1,4 @@
 * @SimplicityGuy
+/.github/workflows/ @SimplicityGuy
+/scripts/check_automation_pin.py @SimplicityGuy
+/tests/test_automation_pin.py @SimplicityGuy

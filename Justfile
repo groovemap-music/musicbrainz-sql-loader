@@ -7,7 +7,7 @@ setup:
     just hygiene --fetch
     uv sync --dev --frozen
 
-source-check: format-check lint contract-check docs-check (hygiene "--base" "origin/main")
+source-check: format-check lint contract-check docs-check automation-pin-shape (hygiene "--base" "origin/main")
 
 format-check:
     uv run ruff format --check .
@@ -26,18 +26,30 @@ secret-scan:
     gitleaks git --redact --no-banner
     gitleaks dir . --redact --no-banner
 
+# Offline: every automation pin is '@<40 lowercase hex> # vX.Y.Z' (scripts/check_automation_pin.py fails closed).
+automation-pin-shape:
+    python3 -I -B scripts/check_automation_pin.py
+
+# Network: also check each pinned SHA is the commit its tag peels to on the automation repository. CI runs this as "Automation pin".
+automation-pin:
+    python3 -I -B scripts/check_automation_pin.py --verify
+
 # CI's required publication-hygiene step, at the revision this repository pins reusable-ci.yml to.
 hygiene *args:
     #!/usr/bin/env bash
     set -euo pipefail
     set -- {{args}}
-    pin="$(cat .github/workflows/*.yml | sed -nE 's#^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*groovemap-music/automation/\.github/workflows/reusable-ci\.yml@([^[:space:]]+).*#\2#p' | sort -u)"
+    # The pin is read, and for --fetch verified against its release tag, by the repository's own verifier
+    # before any automation code is fetched or run. Only a verified full SHA reaches `git fetch`.
+    verify=()
+    if [[ "${1:-}" == --fetch ]]; then verify=(--verify); fi
+    pin="$(python3 -I -B scripts/check_automation_pin.py ${verify[@]+"${verify[@]}"} --print-sha reusable-ci.yml)"
     if [[ ! "$pin" =~ ^[0-9a-f]{40}$ ]]; then
       echo "ERROR .github/workflows/*.yml must pin reusable-ci.yml to exactly one full commit SHA" >&2
       exit 2
     fi
     cache="$(git rev-parse --git-common-dir)/publication-hygiene"
-    script="$cache/$pin.py"
+    script="$cache/verified-$pin.py"
     if [[ "${1:-}" == --fetch ]]; then
       if [[ ! -s "$script" ]]; then
         mkdir -p "$cache"
