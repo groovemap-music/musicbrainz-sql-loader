@@ -807,18 +807,18 @@ class _RecordingPurge:
 
 
 def _extraction_complete_message() -> MagicMock:
-    import orjson
+    import meteorjson
 
     message = MagicMock()
-    message.body = orjson.dumps(_signal())
+    message.body = meteorjson.dumps(_signal())
     return message
 
 
 def _settleable_extraction_delivery() -> AsyncMock:
-    import orjson
+    import meteorjson
 
     message = AsyncMock()
-    message.body = orjson.dumps(_signal())
+    message.body = meteorjson.dumps(_signal())
     message.headers = {}
     message.ack = AsyncMock()
     message.nack = AsyncMock()
@@ -1093,10 +1093,10 @@ R1 = "0e2b0f6e-0000-4000-8000-000000000001"
 
 
 def _record_delivery(record_id: str = R1) -> AsyncMock:
-    import orjson
+    import meteorjson
 
     message = AsyncMock()
-    message.body = orjson.dumps({"id": record_id, "name": "R1"})
+    message.body = meteorjson.dumps({"id": record_id, "name": "R1"})
     message.headers = {}
     return message
 

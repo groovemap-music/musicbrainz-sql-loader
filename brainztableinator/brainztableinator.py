@@ -42,8 +42,8 @@ from common import (
 )
 from common.postgres_resilient import is_permanent_operational_error
 from common.runtime_metrics import SECONDS_DURATION_BUCKETS
+from meteorjson import loads
 from opentelemetry.trace import SpanKind, Status, StatusCode
-from orjson import loads
 from psycopg import IsolationLevel
 from psycopg.errors import InterfaceError, OperationalError
 
