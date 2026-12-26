@@ -4,8 +4,10 @@ orjson up to and including 3.13.0 (the latest release as of 2026-12-14) is affec
 PYSEC-2026-4403..4406, including defects in ``loads()``, which decodes every event body here.
 meteorjson 3.13.0 is Trail of Bits' fork with those defects fixed and the same API.
 
-``groovemap-runtime`` 0.1.0 still depends on orjson, so ``uv.lock`` keeps a transitive copy
-until the runtime pin moves; these tests forbid only a direct dependency and first-party use.
+Upstream orjson is no longer locked or shipped: ``uv.lock`` has no ``orjson`` package. Only the dev
+group carries ``meteorjson-orjson``, a compatibility shim that serves the pinned parity reference,
+which still imports orjson. These tests forbid a direct dependency, a locked ``orjson`` and
+first-party use.
 """
 
 from __future__ import annotations
@@ -70,18 +72,16 @@ def test_project_declares_the_patched_codec_not_orjson() -> None:
     assert "meteorjson" in {_requirement_name(spec) for spec in project["project"]["dependencies"]}
 
 
-def test_lock_keeps_orjson_only_as_the_runtimes_dependency() -> None:
+def test_lock_has_no_upstream_orjson_and_keeps_the_test_only_shim() -> None:
     packages = _toml("uv.lock")["package"]
-    dependents = {
-        package["name"]
-        for package in packages
-        for group in (package.get("dependencies", []), *package.get("dev-dependencies", {}).values())
-        for dependency in group
-        if dependency["name"] == "orjson"
-    }
+    names = {package["name"] for package in packages}
 
-    assert dependents <= {"groovemap-runtime"}
-    assert any(package["name"] == "meteorjson" for package in packages)
+    assert "orjson" not in names
+    assert {"meteorjson", "meteorjson-orjson"} <= names
+    project = _toml("pyproject.toml")
+    runtime = {_requirement_name(spec) for spec in project["project"]["dependencies"]}
+    assert "meteorjson-orjson" not in runtime
+    assert not any(spec.lower().startswith("meteorjson[orjson]") for spec in project["project"]["dependencies"])
 
 
 def test_no_first_party_module_imports_orjson() -> None:

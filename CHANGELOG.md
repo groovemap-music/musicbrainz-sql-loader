@@ -3,6 +3,46 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.10.0 (2026-12-25)
+
+### Release notes
+
+#### Breaking changes
+
+These changes need action from existing deployments. Each item says what to do.
+
+- **Entities deleted or merged upstream are now removed, and that needs database-schema v0.19.0.** An artist, label, release group or release a new MusicBrainz dump no longer carries used to stay in PostgreSQL for good. In `RELOAD_MODE=seen` the loader now deletes it when an extraction completes, writes a `link_removed` event for each Discogs link it held, and drops a removed release's MusicBrainz `graph.issued_on` range. The purge keeps its existing guards and its 90% delete cap, and an entity list that holds fewer distinct MBIDs than `SEEN_MIN_FRACTION` (default 1.0) of the extraction's `record_counts` vetoes the whole purge, child tables included. Apply database-schema v0.19.0 first, with the loaders stopped. Without it the loader still starts and runs as before: the startup probe for `loader_seen.musicbrainz_artists`, `_labels`, `_release_groups` and `_releases` fails, the loader logs that entities deleted upstream are not purged this run, and it purges no entity. The child-table lists keep the mode they had. The default `shadow` mode never deletes an entity. It only logs `Seen-list shadow for musicbrainz.<kind>`.
+- **If you run `RELOAD_MODE=seen`, do one full reload in `shadow` after upgrading, then go back to `seen`.** The entity lists are new and empty, and an entity purge is a delete, so the first one must not be the first time anyone sees what it would remove. `shadow` fills the four lists and logs, per kind, whether the seen purge would match: each `Seen-list shadow for musicbrainz.<kind>` line needs `matches = true` (`intact`, `refreshed_not_seen = 0` and `guard_passes`), and `seen_purge` is how many entities the first `seen` purge would remove. `docs/configuration.md` already says never to set `seen` without a matching shadow reload, and before this release that evidence did not exist for entities. Set `RELOAD_MODE=shadow`, let one full MusicBrainz extraction settle, check each line and compare `seen_purge` with what you expect upstream to have deleted or merged, then set `RELOAD_MODE=seen` again. A list that was not opened before an extraction began is not intact, so upgrading in the middle of an extraction purges nothing until the next one.
+- **A record older than the stored row is refused, and that needs database-schema v0.19.0 too.** An older message delivered after a newer one for the same MBID (a dead letter replayed after the next dump loaded, or a redelivery) is now acknowledged and writes nothing: no row, event, relationship, link, medium or alias. Before, it overwrote the row, brought back child rows the newer dump dropped, and wrote a false `link_changed` event into `public.identity_link_events`. Versions are compared as strings, and only `YYYYMMDD` or `YYYYMMDD-HHMMSS` versions order a record. An unversioned record never replaces a versioned row, and a row with no version takes any record. Without v0.19.0, which adds a text `dump_version` to the four entity tables, the loader logs `Out-of-order guard disabled` and writes as before, so purge a dead letter, do not replay it, once a newer dump has loaded. With the guard on, replaying old dead letters to restore older values no longer works.
+- **A message that can never be written is dead-lettered on its first delivery.** A body that is valid JSON but not an object (`[]`, `null`, a string), or a record whose `relations` or `external_links` is not an array of objects, is refused by name before a database connection is taken. An explicit `null` list is refused too, since reading it as no rows would let the purge delete the record's stored relationships. Before, these were requeued up to 500 times behind the outage backoff, each holding a delivery slot, and logged as "backend unavailable". Expect them in the dead-letter queue, where each vetoes the purge for its extraction, and fix the producer, not the loader. A record that omits `relations` or `external_links` is still accepted.
+- **Any error that is not a database outage is dead-lettered, not retried.** Only a lost connection, an `OperationalError` outside SQLSTATE class 54, an unavailable pool or write slot, and a failed reconciliation are requeued. A record the shared validator rejected used to sit unacknowledged in its queue forever and never reached the dead-letter count that vetoes the purge, so the purge could delete a record that is still upstream. If you alert on a queue that never drains, expect it to drain into the dead-letter queue now. A record that is retrying or dead-lettered vetoes the purge and is recorded in `purge_vetoed`.
+- **The health endpoint reports messages in retry.** The body gains `retrying_messages` (a count per stream) and `last_error_type` (the exception class name only, `null` when nothing retries). While a message waits out a requeue and no record was written in the last ten seconds, `current_task` reads `Retrying N messages` instead of `Idle - waiting for messages`. `status` stays `healthy` on purpose: the endpoint answers 503 for any other status, and a restart does not help a database outage. Update any probe or dashboard that matches `current_task` text or rejects unknown keys, and alert on `retrying_messages` to see an outage.
+- **The command line rejects unknown arguments.** An argument other than `--help` or `--version` exits with status 2 before the service starts, so a launcher or container command that passes extra arguments no longer runs. Remove them. `--help` and `--version` print and exit 0 without waiting out `STARTUP_DELAY` or reading configuration, and the README gains "Run it locally".
+
+#### Other changes
+
+- A write for one MBID takes a per-record advisory lock, and the delivery transaction states `READ COMMITTED`. Two overlapping messages for one MBID used to give the identity ledger `1 -> 3` beside `1 -> 2`, a change that never happened. Now it records `1 -> 2` then `2 -> 3`.
+- External links are written with the canonical entity type, so the legacy spelling `release_group` becomes `release-group`, the spelling relationships use. Every record processor in the current tree already passed `release-group`, so no stored row changes and none is rewritten. Only a caller of the module-level `_insert_external_links` helper that passes the old spelling is affected. No action is needed.
+- JSON bodies are decoded with `meteorjson`, Trail of Bits' API-compatible fork, because orjson 3.13.0 has unpatched critical advisories (PYSEC-2026-4403 to 4406), including in `loads()`. Golden tests pin the stored JSON to what orjson produced. Upstream orjson is no longer locked or shipped. A test-only shim, `meteorjson-orjson`, serves the pinned parity reference that still imports it.
+- The source distribution ships only an explicit allow list of files. The empty `.gitleaks.toml` and `.cz.toml`, which switched the secret scan off, are removed, and a test plants a secret to prove the scan finds it.
+- Development dependencies and CI actions are updated, including `jdx/mise-action` 5.6.0. The database-schema pin moves to v0.19.0.
+
+### Fix
+
+- **test**: retain patched JSON compatibility for pinned parity reference
+- **security**: use patched JSON codec and retain dependency contracts
+- **deps**: replace the vulnerable orjson with meteorjson
+- **reconciliation**: purge entities deleted or merged upstream from their seen lists
+- **ci**: drop empty .gitleaks.toml and .cz.toml; test the secret scan detects a planted secret
+- **persistence**: write external links with the canonical entity type
+- **health**: report messages in retry instead of idle
+- **cli**: print help and version before starting, and document a local run
+- **persistence**: serialize messages for one MBID with a record lock
+- **build**: allowlist sdist contents so local tracker state is never packed
+- **delivery**: reject a message that can never be written before the write
+- **reconcile**: veto the purge for a record that failed or is still retrying
+- **persistence**: refuse a record older than the stored row
+
 ## v0.9.1 (2026-12-07)
 
 ### Release notes
