@@ -1,9 +1,9 @@
 # GrooveMap musicbrainz-sql-loader
 
-`musicbrainz-sql-loader` consumes versioned MusicBrainz catalog events and loads the
-complete MusicBrainz dataset into PostgreSQL. It owns the SQL write path for artists,
-labels, release groups, releases, relationships, and external links; it does not create
-or migrate the database schema.
+`musicbrainz-sql-loader` consumes versioned MusicBrainz catalog events and loads MusicBrainz
+artists, labels, release groups and releases, with their relationships and external links,
+into PostgreSQL. It owns the SQL write path for those tables; it does not create or migrate
+the database schema.
 
 ```mermaid
 flowchart LR
@@ -61,9 +61,74 @@ shutdown cancels subscriptions before closing the connection; a delivery that re
 shutdown guard is left unsettled so RabbitMQ can redeliver it once after restart. Completion
 state is intentionally in memory, while records and queues remain durable.
 
+**Entities deleted or merged upstream.** MusicBrainz removes and merges artists, labels, release
+groups and releases every month. The loader removes them, with a `link_removed` identity event
+for each Discogs link they held and, for a release, its `graph.issued_on` edges, only in
+`RELOAD_MODE=seen` against database-schema 0.19.0 or later, which carries the entity seen lists
+(`loader_seen.musicbrainz_<kind>`). Until then, which includes the default `shadow` mode, such
+an entity stays in PostgreSQL with its Discogs link, and readers see it as live. The purge is
+skipped whenever the extraction was not seen whole. See
+[completion tracking](docs/file-completion-tracking.md#extraction_complete) and
+[Reload mode](docs/configuration.md#reload-mode).
+
 See [Import and restart behavior](docs/musicbrainz-sync.md),
 [consumer draining](docs/consumer-cancellation.md), and
 [completion tracking](docs/file-completion-tracking.md) for operational detail.
+
+## Run it locally
+
+This loads one artist end to end on your machine: a throwaway PostgreSQL, a throwaway
+RabbitMQ, the schema, the loader, and one sample message. It needs Docker and
+[uv](https://docs.astral.sh/uv/), and runs from a checkout of this repository. The images are
+the pinned ones the integration tests use. The passwords are throwaway values for these
+containers only.
+
+`musicbrainz-sql-loader --help` and `--version` print and exit without starting anything.
+
+1. Start PostgreSQL and RabbitMQ, and wait for both to accept connections:
+
+```bash services
+docker run --detach --rm --name msl-postgres --env POSTGRES_PASSWORD=local-only --publish 127.0.0.1:5432:5432 postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
+docker run --detach --rm --name msl-rabbitmq --env RABBITMQ_DEFAULT_USER=loader --env RABBITMQ_DEFAULT_PASS=local-only --publish 127.0.0.1:5672:5672 rabbitmq:4-management@sha256:c200fd496482cda18c412be4e6f244830e1e75949b8cf5f0e887cea9ea456109
+until docker exec msl-postgres pg_isready -q -U postgres; do sleep 1; done
+until docker exec --user rabbitmq msl-rabbitmq rabbitmq-diagnostics -q check_port_listener 5672; do sleep 1; done
+```
+
+2. Set the six required variables, then create the schema. The loader issues no DDL, so this
+   runs the pinned `groovemap-database-schema` initializer for PostgreSQL only:
+
+```bash schema
+uv sync --dev --frozen
+export POSTGRES_HOST=127.0.0.1 POSTGRES_USERNAME=postgres POSTGRES_PASSWORD=local-only POSTGRES_DATABASE=postgres
+export RABBITMQ_HOST=127.0.0.1 RABBITMQ_USERNAME=loader RABBITMQ_PASSWORD=local-only
+uv run python scripts/apply-schema.py
+```
+
+3. Start the loader in this shell, or in a second one with the same variables exported. It
+   declares its queues on the broker, so start it before publishing. `STARTUP_DELAY=0` skips
+   the five-second wait meant for Compose:
+
+```bash loader
+STARTUP_DELAY=0 uv run musicbrainz-sql-loader
+```
+
+4. Publish one sample artist to the `groovemap-musicbrainz-artists` exchange and read it back:
+
+```bash publish
+uv run python scripts/publish-sample-artist.py
+docker exec msl-postgres psql -U postgres -c "SELECT mbid, name, type, area FROM musicbrainz.artists"
+```
+
+   After a moment the query returns one row, `Nirvana`, `Group`, `United States`. The message
+   is the artist record `scripts/publish-sample-artist.py` builds: `id` (the MBID), `name`,
+   `sort_name`, `mb_type`, `area`, `begin_date`, `end_date` and `ended`. Publishing it again
+   changes nothing.
+
+5. Stop the loader with Ctrl+C, then remove both containers and their volumes:
+
+```bash cleanup
+docker rm --force --volumes msl-postgres msl-rabbitmq
+```
 
 ## Configuration
 
@@ -168,9 +233,11 @@ just check
 just test-integration
 ```
 
-`just test-integration` runs the delivery/transaction boundary against a pinned disposable
-PostgreSQL container. Set `TEST_DATABASE_URL` to use an already provisioned disposable test
-database instead.
+`just test-integration` runs two scripts: the delivery/transaction boundary against a pinned
+disposable PostgreSQL container, then the shared write admission lane (the same lane as
+`just test-admission-integration`), which also starts a disposable RabbitMQ container. Set
+`TEST_DATABASE_URL` to use an already provisioned disposable test database for the first script
+instead; the admission script always starts its own containers.
 
 `just test-parity` is the one lane that needs a second engine. It feeds the same fixture
 events to this loader's PostgreSQL and to a pinned `musicbrainz-graph-enricher`'s Neo4j,
@@ -178,18 +245,20 @@ then compares the two graphs per edge label against a registry of the difference
 remain and why. It starts and removes both containers itself, and is outside `just check`;
 CI runs it as its own `parity` job on every pull request and push to `main`. See [Cross-store parity with the graph enricher](docs/store-parity.md).
 
-`just test-admission-integration` is the other opt-in lane. It starts disposable RabbitMQ and
-PostgreSQL containers itself and checks that shared write admission stays bounded across
+`just test-admission-integration` runs only the second of those scripts, so it is already part of
+`just test-integration`. It starts disposable RabbitMQ and PostgreSQL containers itself and checks that shared write admission stays bounded across
 cancellation, redelivery, and consumer recovery. See [Database resilience](docs/database-resilience.md#postgresql).
 
-`just check` is credential-free: PostgreSQL and RabbitMQ boundaries are mocked. The
-operator-facing recipe surface is:
+`just check` is credential-free: PostgreSQL and RabbitMQ boundaries are mocked. It runs
+`source-check`, `typecheck`, `coverage`, `secret-scan`, `build`, `install-check`, `license-check`
+and `bump-preview`, and nothing else. `just test-integration`, `just test-admission-integration`,
+`just test-parity` and `just bench-write` are opt-in lanes outside it. The operator-facing recipe surface is:
 
 | Recipe | Contract |
 | --- | --- |
 | `just setup` | Install the frozen development environment. |
-| `just format-check` / `just lint` / `just contract-check` | Run the three source checks independently. |
-| `just source-check` | Run format, lint, and promoted-contract checks together. |
+| `just format-check` / `just lint` / `just contract-check` / `just docs-check` | Run the four source checks independently. `docs-check` fails when the README, changelog, `docs/` or the package source name a private host, tracker id or repository. |
+| `just source-check` | Run format, lint, promoted-contract and public-docs checks together. |
 | `just format` | Apply Ruff formatting and safe lint fixes to the worktree. |
 | `just typecheck` | Type-check the `brainztableinator` package. |
 | `just test` / `just coverage` | Run the same unit and regression suite with coverage; CI uses `coverage`. |
@@ -204,7 +273,7 @@ operator-facing recipe surface is:
 | `just install-check` | Build, then verify the wheel in an isolated environment. |
 | `just license-check` | Verify package metadata and dependency licenses. |
 | `just bump-preview` | Verify the Commitizen version-bump preview. |
-| `just check` | Run every preceding validation capability. |
+| `just check` | Run `source-check`, `typecheck`, `coverage`, `secret-scan`, `build`, `install-check`, `license-check` and `bump-preview`; not the opt-in lanes above. |
 | `just audit` | Run the separate network-backed vulnerability audit. |
 | `just prepare-runtime-wheel` | Stage the hash-pinned requirements and first-party wheels for an image build. |
 | `just image` | Stage the locked dependencies, build the local image, and check its installed set against `uv.lock`. |

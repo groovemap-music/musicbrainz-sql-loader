@@ -164,7 +164,7 @@ async def test_missing_write_admission_fails_before_pool_checkout() -> None:
     with (
         patch.object(service, "connection_pool", pool),
         patch.object(service, "write_admission", None),
-        pytest.raises(RuntimeError, match="Write admission not initialized"),
+        pytest.raises(service.DatabaseUnavailableError, match="Write admission not initialized"),
     ):
         await service._handle_data_message(_message(), "artists")
 

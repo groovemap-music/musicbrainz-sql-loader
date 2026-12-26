@@ -18,7 +18,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from common import DatabaseUnavailableError, DeliveryResult, Settlement, WriteAdmission
-from psycopg.errors import IntegrityError
+from common.identifiers import IdentifierValidationError
+from psycopg.errors import IntegrityError, OperationalError
 
 import brainztableinator.brainztableinator as service
 from brainztableinator._persistence import PostgreSQLMusicBrainzWriter
@@ -763,6 +764,7 @@ class _RecordingPurge:
         self.calls: int = 0
         self.completions: list[tuple[str, Any]] = []
         self.dead_lettered_types: list[str] = []
+        self.retrying: set[tuple[str, str]] = set()
         self.boundary = BOUNDARY
         self.lost_lists: tuple[str, ...] = ()
         self._error = error
@@ -783,6 +785,12 @@ class _RecordingPurge:
 
     def record_dead_letter(self, data_type: str) -> None:
         self.dead_lettered_types.append(data_type)
+
+    def record_retry(self, data_type: str, record_id: str) -> None:
+        self.retrying.add((data_type, record_id))
+
+    def record_resolved(self, data_type: str, record_id: str) -> None:
+        self.retrying.discard((data_type, record_id))
 
     expected_data_types = frozenset(DATA_TYPES)
     is_settled = False
@@ -961,11 +969,10 @@ class TestServiceLatching:
         monkeypatch: pytest.MonkeyPatch,
         mock_async_pool: MagicMock,
     ) -> None:
-        """An IntegrityError never reaches ``_reject``, so only the later mark fires.
+        """An IntegrityError never reaches ``_reject``, so the classifier marks it.
 
-        This is why the mark after ``run_delivery`` cannot simply be dropped in favour
-        of the early one: the classifier turns a deterministic database error into a
-        rejection the handler itself never returned.
+        The classifier turns a deterministic database error into a rejection the handler
+        itself never returned, and marks the veto before the broker is told.
         """
         purge = _RecordingPurge()
         monkeypatch.setattr(service, "stale_row_purge", purge)
@@ -979,11 +986,14 @@ class TestServiceLatching:
         message = AsyncMock()
         message.body = b'{"id": "0e2b0f6e-0000-4000-8000-000000000000", "name": "Artist"}'
         message.headers = {}
+        marked_when_settled: list[frozenset[str]] = []
+        message.nack.side_effect = lambda **_kwargs: marked_when_settled.append(purge.dead_lettered)
 
         result = await service.on_data_message(message, "artists")
 
         assert result.settlement is Settlement.REJECT
-        assert purge.dead_lettered_types == ["artists"]
+        assert marked_when_settled == [frozenset({"artists"})]
+        assert purge.dead_lettered == frozenset({"artists"})
 
     @pytest.mark.asyncio
     async def test_an_acked_delivery_is_not_recorded_as_a_dead_letter(
@@ -1077,3 +1087,161 @@ class TestTheDeadLetterVetoIsRecordedBeforeSettlement:
 
         assert result == DeliveryResult(Settlement.REJECT, "failed", "ValidationError")
         message.nack.assert_awaited_once_with(requeue=False)
+
+
+R1 = "0e2b0f6e-0000-4000-8000-000000000001"
+
+
+def _record_delivery(record_id: str = R1) -> AsyncMock:
+    import meteorjson
+
+    message = AsyncMock()
+    message.body = meteorjson.dumps({"id": record_id, "name": "R1"})
+    message.headers = {}
+    return message
+
+
+def _record_pool() -> MagicMock:
+    """A pool whose connection and transaction open and close, for the record's own write."""
+    connection = AsyncMock()
+    transaction = AsyncMock()
+    transaction.__aenter__ = AsyncMock(return_value=None)
+    transaction.__aexit__ = AsyncMock(return_value=None)
+    connection.transaction = MagicMock(return_value=transaction)
+    checkout = AsyncMock()
+    checkout.__aenter__ = AsyncMock(return_value=connection)
+    checkout.__aexit__ = AsyncMock(return_value=None)
+    pool = MagicMock()
+    pool.connection = MagicMock(return_value=checkout)
+    return pool
+
+
+class TestARecordStillBeingRetriedVetoes:
+    """A requeued record has not refreshed its rows, so it vetoes the purge like a dead letter."""
+
+    @pytest.mark.asyncio
+    async def test_a_record_still_retrying_vetoes_the_whole_purge(
+        self,
+        mock_async_pool: MagicMock,
+        mock_cursor: MagicMock,
+    ) -> None:
+        _script_counts(mock_cursor, [(1000, 1), (1000, 1)], rowcounts=[1, 1])
+        purge = _latched(mock_async_pool)
+        purge.record_retry("releases", R1)
+
+        assert purge.retrying == frozenset({"releases"})
+        assert purge.vetoing == frozenset({"releases"})
+        assert await purge.purge() == {}
+        mock_cursor.execute.assert_not_awaited()
+        assert purge.settled_boundary == BOUNDARY
+
+    @pytest.mark.asyncio
+    async def test_a_record_that_then_succeeded_no_longer_vetoes(
+        self,
+        mock_async_pool: MagicMock,
+        mock_cursor: MagicMock,
+    ) -> None:
+        _script_counts(mock_cursor, [(100, 10), (100, 10)], rowcounts=[10, 10])
+        purge = _latched(mock_async_pool)
+        purge.record_retry("releases", R1)
+        purge.record_resolved("releases", R1)
+
+        assert purge.retrying == frozenset()
+        assert await purge.purge() == {RELATIONSHIPS: 10, EXTERNAL_LINKS: 10}
+
+    def test_settling_and_reset_forget_the_retry_marks(self, mock_async_pool: MagicMock) -> None:
+        purge = _latched(mock_async_pool)
+        purge.record_retry("releases", R1)
+        purge._settle(BOUNDARY)
+        assert purge.retrying == frozenset()
+
+        purge.record_retry("releases", R1)
+        purge.reset()
+        assert purge.retrying == frozenset()
+
+
+class TestTheJudgeScenario:
+    """F2: R1 failed while its type's signal and the other three latched the purge.
+
+    Before the fix any non-database error was transient, so R1 sat unacked in its live queue,
+    invisible to the dead-letter veto, and the purge deleted its relationships and links.
+    """
+
+    @pytest.mark.parametrize(
+        ("error", "requeued", "vetoing"),
+        [
+            pytest.param(IdentifierValidationError("identifiers_version", "must be '1'"), False, "dead_lettered", id="validator rejects R1"),
+            pytest.param(OperationalError("server closed the connection unexpectedly"), True, "retrying", id="outage requeues R1"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_failed_record_keeps_its_children_through_the_purge(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        mock_async_pool: MagicMock,
+        mock_cursor: MagicMock,
+        error: Exception,
+        requeued: bool,
+        vetoing: str,
+    ) -> None:
+        _script_counts(mock_cursor, [(8, 3), (8, 3)], rowcounts=[3, 3])
+        purge = StaleChildRowPurge(mock_async_pool, MagicMock(), admission=service.write_admission)
+        monkeypatch.setattr(service, "stale_row_purge", purge)
+        monkeypatch.setattr(service, "connection_pool", _record_pool())
+        monkeypatch.setattr(service, "completed_files", set())
+        monkeypatch.setattr(service, "CONSUMER_CANCEL_DELAY", 0)
+        monkeypatch.setattr(service.outage_backoff, "wait", AsyncMock())
+        monkeypatch.setitem(service.PROCESSORS, "releases", AsyncMock(side_effect=error))
+
+        marked_when_settled: list[frozenset[str]] = []
+        delivery = _record_delivery()
+        delivery.nack.side_effect = lambda **_kwargs: marked_when_settled.append(getattr(purge, vetoing))
+        await service.on_data_message(delivery, "releases")
+
+        delivery.nack.assert_awaited_once_with(requeue=requeued)
+        assert marked_when_settled == [frozenset({"releases"})], "the veto must already exist when the delivery is settled"
+
+        monkeypatch.setattr(service, "connection_pool", None)
+        for data_type in DATA_TYPES:
+            signal = _settleable_extraction_delivery()
+            await service.on_data_message(signal, data_type)
+            signal.ack.assert_awaited_once_with()
+
+        assert purge.settled_boundary == BOUNDARY
+        assert _deletes(mock_cursor) == [], "R1 is still upstream, so its children must survive"
+        mock_async_pool.connection.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_record_that_recovers_before_the_signals_lets_the_purge_run(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        mock_async_pool: MagicMock,
+        mock_cursor: MagicMock,
+    ) -> None:
+        """The retry veto only holds while the record is retrying, not for the whole run."""
+        _script_counts(mock_cursor, [(8, 3), (8, 3)], rowcounts=[3, 3])
+        purge = StaleChildRowPurge(mock_async_pool, MagicMock(), admission=service.write_admission)
+        monkeypatch.setattr(service, "stale_row_purge", purge)
+        monkeypatch.setattr(service, "connection_pool", _record_pool())
+        monkeypatch.setattr(service, "completed_files", set())
+        monkeypatch.setattr(service, "CONSUMER_CANCEL_DELAY", 0)
+        monkeypatch.setattr(service.outage_backoff, "wait", AsyncMock())
+        processor = AsyncMock(side_effect=[OperationalError("server closed the connection unexpectedly"), None])
+        monkeypatch.setitem(service.PROCESSORS, "releases", processor)
+
+        failed = _record_delivery()
+        await service.on_data_message(failed, "releases")
+        failed.nack.assert_awaited_once_with(requeue=True)
+        assert purge.retrying == frozenset({"releases"})
+
+        redelivered = _record_delivery()
+        await service.on_data_message(redelivered, "releases")
+        redelivered.ack.assert_awaited_once_with()
+        assert purge.retrying == frozenset()
+
+        monkeypatch.setattr(service, "connection_pool", None)
+        for data_type in DATA_TYPES:
+            await service.on_data_message(_settleable_extraction_delivery(), data_type)
+
+        assert purge.settled_boundary == BOUNDARY
+        assert len(_deletes(mock_cursor)) == 2

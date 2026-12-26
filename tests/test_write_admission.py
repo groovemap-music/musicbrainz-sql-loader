@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 from common import WriteAdmission
+from psycopg import IsolationLevel
 
 
 @pytest.mark.asyncio
@@ -39,6 +40,7 @@ async def test_entity_queues_share_admission_and_cancel_safely(monkeypatch) -> N
 
     conn = MagicMock()
     conn.set_autocommit = AsyncMock()
+    conn.set_isolation_level = AsyncMock()
     conn.transaction.return_value = AsyncMock()
 
     @contextlib.asynccontextmanager
@@ -79,6 +81,9 @@ async def test_entity_queues_share_admission_and_cancel_safely(monkeypatch) -> N
         for index, message in enumerate(messages):
             assert message.ack.await_count == (0 if index in (0, 7) else 1)
             message.nack.assert_not_awaited()
+        # Each message waits on its record lock first; only READ COMMITTED lets what runs after
+        # the wait see what the message it waited on committed, so it is stated, not inherited.
+        conn.set_isolation_level.assert_awaited_with(IsolationLevel.READ_COMMITTED)
     finally:
         release.set()
         for task in tasks:

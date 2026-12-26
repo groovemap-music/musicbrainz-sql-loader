@@ -1,5 +1,7 @@
+import argparse
 import asyncio
 import contextlib
+import importlib.metadata
 import os
 import signal
 import sys
@@ -42,10 +44,11 @@ from common.postgres_resilient import is_permanent_operational_error
 from common.runtime_metrics import SECONDS_DURATION_BUCKETS
 from meteorjson import loads
 from opentelemetry.trace import SpanKind, Status, StatusCode
-from psycopg.errors import DataError, IntegrityError, InterfaceError, OperationalError
+from psycopg import IsolationLevel
+from psycopg.errors import InterfaceError, OperationalError
 
 from brainztableinator._derived_refresh import close_superseded_latches, derived_refresh_available, refresh_derived_relations
-from brainztableinator._persistence import PostgreSQLMusicBrainzWriter
+from brainztableinator._persistence import PostgreSQLMusicBrainzWriter, dump_version_columns_present
 from brainztableinator._purge_veto import (
     consecutive_vetoes,
     extraction_key,
@@ -54,8 +57,8 @@ from brainztableinator._purge_veto import (
     recorded_vetoes,
 )
 from brainztableinator._reconciliation import StaleChildRowPurge, reconciliation_columns_present
-from brainztableinator._record_processing import MusicBrainzRecordProcessor
-from brainztableinator._seen_lists import reopen_lost_lists, resolve_reload_mode
+from brainztableinator._record_processing import MusicBrainzRecordProcessor, json_type_name, malformed_child_rows
+from brainztableinator._seen_lists import entity_seen_lists_present, reopen_lost_lists, resolve_reload_mode
 from brainztableinator.config import MusicBrainzSQLLoaderConfig
 from brainztableinator.queue_names import (
     AMQP_EXCHANGE_TYPE,
@@ -79,6 +82,7 @@ from brainztableinator.queue_names import (
 logger = structlog.get_logger(__name__)
 
 SERVICE_NAME = "musicbrainz-sql-loader"
+DISTRIBUTION_NAME = "groovemap-musicbrainz-sql-loader"
 # The queue suffix is a durable broker identifier used by deployed installations.
 # Changing it would create new queues and strand messages in the existing queues.
 AMQP_CONSUMER_ID = "brainztableinator"
@@ -424,11 +428,29 @@ def _broker_handouts(message: AbstractIncomingMessage) -> int:
 
 
 class _MusicBrainzFailureClassifier:
-    """Classify persistence failures, and end a retry once its requeue budget is spent."""
+    """Classify persistence failures, and end a retry once its requeue budget is spent.
+
+    Only a database that is down or unreachable is worth retrying. Anything else a record raises
+    (a validation error, a bad field, a bug) fails the same way on every delivery, so it is
+    dead-lettered at once, where the purge's dead-letter veto sees it. Retried instead, the record
+    sat unacked in its live queue, invisible to the veto, while the purge deleted its children.
+
+    The verdict is told to the purge before ``run_delivery`` settles the message, so no signal
+    running concurrently can latch and purge in between: a requeued record is marked as retrying
+    (see `StaleChildRowPurge.record_retry`), and a rejected one as a dead letter.
+    """
 
     def __init__(self, data_type: str, handouts: int = 0) -> None:
         self._data_type = data_type
         self._handouts = handouts
+        # The record this delivery carries, set by `_handle_data_message` once the id is known.
+        self.record_id: str | None = None
+        # Identifies a delivery with no record id (a signal) in the retry tally.
+        self.message_key: str = f"{data_type}-signal"
+
+    @property
+    def retry_key(self) -> str:
+        return self.record_id or self.message_key
 
     def __call__(self, error: BaseException) -> FailureKind:
         kind = self._classify(error)
@@ -440,8 +462,21 @@ class _MusicBrainzFailureClassifier:
                 error_type=type(error).__name__,
                 error=str(error),
             )
-            return FailureKind.DETERMINISTIC
+            kind = FailureKind.DETERMINISTIC
+        if kind is FailureKind.TRANSIENT:
+            _mark_retrying(self._data_type, self.retry_key, type(error).__name__)
+        self._tell_the_purge(error, kind)
         return kind
+
+    def _tell_the_purge(self, error: BaseException, kind: FailureKind) -> None:
+        purge = stale_row_purge
+        if purge is None or isinstance(error, ReconciliationFailed):
+            # A failed signal protects no rows of its own; see `on_data_message`.
+            return
+        if kind is FailureKind.DETERMINISTIC:
+            purge.record_dead_letter(self._data_type)
+        elif self.record_id is not None:
+            purge.record_retry(self._data_type, self.record_id)
 
     def _classify(self, error: BaseException) -> FailureKind:
         if is_permanent_operational_error(error):
@@ -459,15 +494,17 @@ class _MusicBrainzFailureClassifier:
         if isinstance(error, (InterfaceError, OperationalError, DatabaseUnavailableError)):
             logger.warning("⚠️ Database connection issue, will retry", error=str(error))
             return FailureKind.TRANSIENT
-        if isinstance(error, (DataError, IntegrityError)):
-            logger.error(
-                "❌ Non-retryable data error, nacking without requeue",
-                data_type=self._data_type,
-                error=str(error),
-            )
-            return FailureKind.DETERMINISTIC
-        logger.error("❌ Failed to process message", data_type=self._data_type, error=str(error))
-        return FailureKind.TRANSIENT
+        if isinstance(error, ReconciliationFailed):
+            # The delete-reconciliation itself failed: the signal is good, so it must come back.
+            logger.error("❌ Failed to process message", data_type=self._data_type, error=str(error))
+            return FailureKind.TRANSIENT
+        logger.error(
+            "❌ Failed to process message, nacking without requeue",
+            data_type=self._data_type,
+            error_type=type(error).__name__,
+            error=str(error),
+        )
+        return FailureKind.DETERMINISTIC
 
     async def wait_before_requeue(self) -> None:
         """Wait on every call: an unpaced nack comes straight back, hundreds of times a second."""
@@ -501,6 +538,34 @@ last_message_time = {
     "releases": 0.0,
 }
 completed_files: set[str] = set()
+
+# Deliveries that failed transiently and are waiting out a requeue, per stream. Each entry is
+# the record id (or, for a signal without one, the broker message id), so a message that fails
+# again on every redelivery counts once. Surfaced by `get_health_data`.
+retrying_keys: dict[str, set[str]] = {data_type: set() for data_type in MUSICBRAINZ_DATA_TYPES}
+# Exception class name of the most recent requeue; never its message, which can hold record
+# data or connection details. Reset when no message is retrying any more.
+last_retry_error_type: str | None = None
+
+
+def _retrying_counts() -> dict[str, int]:
+    return {data_type: len(keys) for data_type, keys in retrying_keys.items()}
+
+
+def _mark_retrying(data_type: str, key: str, error_type: str) -> None:
+    """Count a delivery as retrying from the moment its failure is classified, backoff included."""
+    global last_retry_error_type
+    retrying_keys.setdefault(data_type, set()).add(key)
+    last_retry_error_type = error_type
+
+
+def _clear_retrying(data_type: str, key: str) -> None:
+    """Drop a delivery that succeeded or was dead-lettered; forget the error once none retry."""
+    global last_retry_error_type
+    retrying_keys.setdefault(data_type, set()).discard(key)
+    if not any(retrying_keys.values()):
+        last_retry_error_type = None
+
 
 # Paces every requeue, because nothing else does: RabbitMQ 4.3.5 and 4.4.0 do not spend
 # x-delivery-limit on nack(requeue=True), so a nacked message comes straight back forever.
@@ -604,6 +669,11 @@ def get_health_data() -> dict[str, Any]:
     if active_task is None and len(consumer_tags) > 0:
         active_task = "Idle - waiting for messages"
 
+    retrying_messages = _retrying_counts()
+    retrying_total = sum(retrying_messages.values())
+    if retrying_total and active_task is not None and not active_task.startswith("Processing"):
+        active_task = f"Retrying {retrying_total} message{'' if retrying_total == 1 else 's'}"
+
     alarm_types = _consumer_alarm_types(current_time)
     is_stuck = bool(alarm_types)
 
@@ -631,6 +701,8 @@ def get_health_data() -> dict[str, Any]:
         "consumer_cancellation_failed": consumer_cancellation_failed,
         "active_consumers": list(consumer_tags.keys()),
         "consumer_alarm_types": alarm_types,
+        "retrying_messages": retrying_messages,
+        "last_error_type": last_retry_error_type,
         "completed_files": list(completed_files),
         "timestamp": datetime.now(UTC).isoformat(),
     }
@@ -1099,8 +1171,8 @@ async def dead_letters_waiting(data_type: str) -> int | None:
 async def _settle_purge_veto(purge: StaleChildRowPurge, data: dict[str, Any]) -> None:
     """Gather every source of the veto onto the purge, and record it on the latch.
 
-    A dead-lettered record never refreshed its rows, so a purge would delete current ones. Any
-    dead letter counts, including a dead-lettered ``extraction_complete``, and a broker that
+    A dead-lettered record never refreshed its rows, so a purge would delete current ones, and
+    neither has a record still being retried. Any dead letter counts, including a dead-lettered ``extraction_complete``, and a broker that
     cannot answer counts too: the veto holds until they are replayed or cleared.
 
     Raises:
@@ -1124,7 +1196,7 @@ async def _settle_purge_veto(purge: StaleChildRowPurge, data: dict[str, Any]) ->
     async with admission.slot():
         for vetoing_type in await recorded_vetoes(pool, version):
             purge.record_dead_letter(vetoing_type)
-        await record_extraction(pool, version, sorted(purge.dead_lettered))
+        await record_extraction(pool, version, sorted(purge.vetoing))
 
 
 async def _record_lost_seen_lists(purge: StaleChildRowPurge, data: dict[str, Any]) -> None:
@@ -1163,7 +1235,7 @@ async def keep_seen_lists() -> list[str]:
         return []
     try:
         async with admission.slot():
-            return await reopen_lost_lists(pool, logger)
+            return await reopen_lost_lists(pool, logger, purge.list_data_types)
     except Exception as error:
         logger.error("❌ Could not check the seen lists' registry", error_type=type(error).__name__)
         return []
@@ -1226,7 +1298,7 @@ async def _report_purge_vetoes() -> None:
 
 
 async def _reconcile_deleted_child_rows(data_type: str, data: dict[str, Any]) -> bool:
-    """Reconcile the child-row tables once every entity type has signalled completion.
+    """Reconcile the child-row tables, and in seen mode the entity tables, once every entity type has signalled completion.
 
     ``musicbrainz.relationships`` and ``musicbrainz.external_links`` are written by all
     four entity kinds, so the purge cannot fire on the first ``extraction_complete`` —
@@ -1275,8 +1347,9 @@ def _reject(data_type: str, error_type: str) -> DeliveryResult:
     prefetch above one, an ``extraction_complete`` delivery running concurrently can
     latch and purge in that gap, after this record was nacked and before the mark that
     protects it exists. Marking before the broker is told closes the window for every
-    rejection this function names. ``on_data_message`` still marks afterwards, because
-    the shared classifier can turn a raised failure into a rejection this function never
+    rejection this function names. A raised failure the classifier rejects is marked by
+    the classifier, before settlement too. ``on_data_message`` still marks afterwards,
+    because ``run_delivery`` can turn a spent requeue budget into a rejection no classifier
     sees; the mark is a set membership, so recording it twice costs nothing.
 
     A mark can only ever *skip* a purge, never widen one, so recording one early is the
@@ -1287,13 +1360,27 @@ def _reject(data_type: str, error_type: str) -> DeliveryResult:
     return DeliveryResult(Settlement.REJECT, "failed", error_type)
 
 
-async def _handle_data_message(message: AbstractIncomingMessage, data_type: str) -> DeliveryResult:
-    """Run one local transaction and return settlement intent without touching the broker."""
+async def _handle_data_message(
+    message: AbstractIncomingMessage,
+    data_type: str,
+    classifier: _MusicBrainzFailureClassifier | None = None,
+) -> DeliveryResult:
+    """Run one local transaction and return settlement intent without touching the broker.
+
+    ``classifier`` learns the record's id before the write, so a failure can mark it retrying.
+    """
     try:
-        data: dict[str, Any] = loads(message.body)
+        decoded: Any = loads(message.body)
     except Exception as error:
         logger.error("❌ Failed to parse message", error=str(error))
         return _reject(data_type, type(error).__name__)
+    if not isinstance(decoded, dict):
+        # Valid JSON is not yet a message: every record and signal is an object. Anything else
+        # (`[]`, `null`, a string) fails the same way on every delivery, so it is dead-lettered
+        # here, named for what it is, rather than failing further in on a missing `.get`.
+        logger.error("❌ Message body is not a JSON object", data_type=data_type, body_type=json_type_name(decoded))
+        return _reject(data_type, "ValidationError")
+    data: dict[str, Any] = decoded
 
     if data.get("type") not in ("file_complete", "extraction_complete"):
         # The next extraction's first record re-arms starvation/completion detection
@@ -1359,6 +1446,15 @@ async def _handle_data_message(message: AbstractIncomingMessage, data_type: str)
         logger.error("❌ No processor for data type", data_type=data_type)
         return _reject(data_type, "UnknownEntity")
 
+    malformed = malformed_child_rows(data)
+    if malformed is not None:
+        # Checked before a connection is taken: the write would fail on it every time.
+        logger.error("❌ Nacking record with malformed child rows", data_type=data_type, data_id=data_id, error=malformed)
+        return _reject(data_type, "ValidationError")
+
+    if classifier is not None:
+        classifier.record_id = data_id
+
     record_name = data.get("name", "Unknown")
     logger.debug(
         "🔄 Processing record",
@@ -1367,15 +1463,20 @@ async def _handle_data_message(message: AbstractIncomingMessage, data_type: str)
         record_name=record_name,
     )
 
+    # The database being unready is not a verdict on the record, so these must stay transient.
     if connection_pool is None:
-        raise RuntimeError("Connection pool not initialized")
+        raise DatabaseUnavailableError("Connection pool not initialized")
 
     admission = write_admission
     if admission is None:
-        raise RuntimeError("Write admission not initialized")
+        raise DatabaseUnavailableError("Write admission not initialized")
 
     async with admission.slot(), connection_pool.connection() as conn:
         await conn.set_autocommit(False)
+        # Stated rather than inherited from the server's `default_transaction_isolation`: each
+        # message's first statement waits on its MBID's record lock, and only READ COMMITTED gives
+        # the statements after the wait a snapshot that sees what the message it waited on wrote.
+        await conn.set_isolation_level(IsolationLevel.READ_COMMITTED)
         async with conn.transaction():
             await processor(conn, data)
 
@@ -1403,9 +1504,10 @@ async def on_data_message(message: AbstractIncomingMessage, data_type: str) -> D
         destination = "unknown"
 
     classifier = _MusicBrainzFailureClassifier(data_type, _broker_handouts(message))
+    classifier.message_key = str(getattr(message, "message_id", None) or classifier.message_key)
     result = await run_delivery(
         message,
-        lambda: _handle_data_message(message, data_type),
+        lambda: _handle_data_message(message, data_type, classifier),
         classifier=classifier,
         observer=_delivery_observer,
         destination=destination,
@@ -1421,6 +1523,12 @@ async def on_data_message(message: AbstractIncomingMessage, data_type: str) -> D
         # marks nothing here: replaying it must be able to recover its run. While it sits in
         # the DLQ it still vetoes, through _settle_purge_veto, as any dead letter does.
         stale_row_purge.record_dead_letter(data_type)
+    if stale_row_purge is not None and classifier.record_id is not None and result.settlement in (Settlement.ACK, Settlement.REJECT):
+        # Written, or dead-lettered with its mark already made above: no longer retrying. A
+        # requeued or deferred record keeps its mark until a later delivery settles it.
+        stale_row_purge.record_resolved(data_type, classifier.record_id)
+    if result.settlement in (Settlement.ACK, Settlement.REJECT):
+        _clear_retrying(data_type, classifier.retry_key)
     if result.settlement is Settlement.ACK and result.outcome == "processed":
         outage_backoff.reset()
         if data_type in message_counts:
@@ -1680,7 +1788,19 @@ async def main() -> None:
                 # loader can ship before the schema that carries them. See `_seen_lists`.
                 reload_mode = await resolve_reload_mode(connection_pool, logger, config.reload_mode)
                 _persistence_writer.set_reload_mode(reload_mode)
-                stale_row_purge = StaleChildRowPurge(connection_pool, logger, admission=write_admission, mode=reload_mode)
+                # The entity tables have lists of their own, probed apart: without them, entities
+                # deleted upstream stay, as before. With them, they are appended in shadow and
+                # seen modes and purged in seen mode. See `_seen_lists`.
+                entity_lists = await entity_seen_lists_present(connection_pool, logger, reload_mode)
+                _persistence_writer.set_entity_seen_lists(entity_lists)
+                stale_row_purge = StaleChildRowPurge(
+                    connection_pool,
+                    logger,
+                    admission=write_admission,
+                    mode=reload_mode,
+                    entity_lists=entity_lists,
+                    min_seen_fraction=config.seen_min_fraction,
+                )
                 # The gauge lives in this process, so a restart must not read as the problem going away.
                 await _report_purge_vetoes()
                 # A reset while this service was down is repaired now, before any extraction is
@@ -1690,6 +1810,14 @@ async def main() -> None:
                 logger.warning("⚠️ Delete-reconciliation disabled — the schema has no purge_vetoed column; loading continues")
     except Exception as e:
         logger.error("❌ Delete-reconciliation unavailable this run", error=str(e))
+
+    # The ordering guard keys on `dump_version`, a column groovemap-database-schema owns, so it is
+    # probed before any consumer starts and stays off until it is there: a record older than the
+    # stored row then overwrites it as before. See `_persistence`, "Ordering".
+    try:
+        _persistence_writer.set_version_guard(await dump_version_columns_present(connection_pool, logger))
+    except Exception as e:
+        logger.error("❌ Out-of-order guard unavailable this run", error=str(e))
 
     print(STARTUP_BANNER)
 
@@ -1857,12 +1985,44 @@ async def main() -> None:
         shutdown_telemetry()
 
 
+CLI_DESCRIPTION = (
+    "Consume MusicBrainz catalog events from RabbitMQ and load them into PostgreSQL. Run with no arguments to start the service; it takes no options."
+)
+CLI_EPILOG = (
+    "Required environment: RABBITMQ_USERNAME, RABBITMQ_PASSWORD, POSTGRES_HOST, POSTGRES_USERNAME, "
+    "POSTGRES_PASSWORD, POSTGRES_DATABASE (credentials also read NAME_FILE). Optional: RABBITMQ_HOST "
+    "(default rabbitmq), RABBITMQ_PORT, POSTGRES_PORT, HEALTH_PORT (8002), STARTUP_DELAY (5). "
+    "See README.md 'Run it locally' and docs/configuration.md."
+)
+
+
+def _package_version() -> str:
+    """Return the installed distribution version, or ``unknown`` when run from an unbuilt tree."""
+    try:
+        return importlib.metadata.version(DISTRIBUTION_NAME)
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
+
+
+def parse_cli_args(argv: list[str] | None = None) -> None:
+    """Handle ``--help`` and ``--version``, and reject anything else, before the service starts.
+
+    argparse prints and exits 0 for the two flags, and exits 2 on an unknown argument, so none of
+    them reach logging, telemetry, the startup delay or any connection.
+    """
+    parser = argparse.ArgumentParser(prog=SERVICE_NAME, description=CLI_DESCRIPTION, epilog=CLI_EPILOG)
+    parser.add_argument("--version", action="version", version=f"%(prog)s {_package_version()}")
+    parser.parse_args(argv)
+
+
 def cli() -> None:
     """Run the async service from a console-script entry point.
 
     A startup give-up exits 1 so Docker's restart: on-failure policy sees a failure; a
-    signal-driven shutdown returns normally and exits 0.
+    signal-driven shutdown returns normally and exits 0. ``--help`` and ``--version`` exit 0
+    before anything starts.
     """
+    parse_cli_args()
     try:
         run(main())
     except StartupError:

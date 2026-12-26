@@ -16,6 +16,8 @@ from brainztableinator._record_processing import (
     MusicBrainzRecordProcessor,
     _AliasConflictSummary,
     _legacy_identifiers_block,
+    json_type_name,
+    malformed_child_rows,
 )
 
 
@@ -56,6 +58,9 @@ def _writer() -> MagicMock:
         "replace_release_media_edges",
     ):
         setattr(writer, operation, AsyncMock())
+    writer.lock_record = AsyncMock()
+    writer.mark_entity_seen = AsyncMock()
+    writer.newer_stored_version = AsyncMock(return_value=None)
     return writer
 
 
@@ -93,18 +98,18 @@ async def test_record_processor_maps_an_artist_before_delegating_writes() -> Non
 
 def test_runtime_module_contains_no_entity_sql() -> None:
     runtime = (ROOT / "brainztableinator/brainztableinator.py").read_text(encoding="utf-8")
-    statements = {
-        "artists": _persistence.ARTIST_WRITE,
-        "labels": _persistence.LABEL_WRITE,
-        "releases": _persistence.RELEASE_WRITE,
-        "release_groups": _persistence.RELEASE_GROUP_WRITE,
-        "relationships": _persistence.RELATIONSHIP_SEEN_INSERT,
-        "external_links": _persistence.EXTERNAL_LINK_SEEN_INSERT,
-    }
+    statements = [
+        *(("artists", statement) for statement in _persistence.ARTIST_WRITES.values()),
+        *(("labels", statement) for statement in _persistence.LABEL_WRITES.values()),
+        *(("releases", statement) for statement in _persistence.RELEASE_WRITES.values()),
+        *(("release_groups", statement) for statement in _persistence.RELEASE_GROUP_WRITES.values()),
+        ("relationships", _persistence.RELATIONSHIP_SEEN_INSERT),
+        ("external_links", _persistence.EXTERNAL_LINK_SEEN_INSERT),
+    ]
 
     assert "INSERT INTO musicbrainz" not in runtime
     assert "UPDATE musicbrainz" not in runtime
-    for table, statement in statements.items():
+    for table, statement in statements:
         assert f"INSERT INTO musicbrainz.{table}" in statement
 
 
@@ -444,3 +449,46 @@ async def test_a_legacy_release_event_without_the_identifier_fields_attaches_not
     # has no identifiers at all, and must not be rejected for it.
     attach.assert_not_awaited()
     writer.upsert_release.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"id": "x"},
+        {"id": "x", "relations": [], "external_links": []},
+        {"id": "x", "relations": [{"target_mbid": "y", "target_type": "label", "type": "contract"}, {}]},
+        {"id": "x", "external_links": [{"url": "https://example.com", "service": "homepage"}]},
+    ],
+)
+def test_child_rows_the_writers_can_read_pass(record: dict[str, Any]) -> None:
+    assert malformed_child_rows(record) is None
+
+
+@pytest.mark.parametrize(
+    ("record", "reason"),
+    [
+        ({"relations": "oops"}, "relations: must be an array of objects, not string"),
+        ({"relations": None}, "relations: must be an array of objects, not null"),
+        ({"relations": {"type": "member"}}, "relations: must be an array of objects, not object"),
+        ({"relations": [{}, None]}, "relations[1]: must be an object, not null"),
+        ({"relations": [["nested"]]}, "relations[0]: must be an object, not array"),
+        ({"external_links": 5}, "external_links: must be an array of objects, not number"),
+        ({"external_links": ["https://example.com"]}, "external_links[0]: must be an object, not string"),
+        ({"external_links": [True]}, "external_links[0]: must be an object, not boolean"),
+    ],
+)
+def test_child_rows_the_writers_would_fail_on_are_named(record: dict[str, Any], reason: str) -> None:
+    """Every shape here raised from `.get` or iteration inside the write, on every delivery."""
+    assert malformed_child_rows(record) == reason
+
+
+def test_json_type_names_follow_json() -> None:
+    assert [json_type_name(value) for value in (None, True, 0, 1.5, "s", [], {})] == [
+        "null",
+        "boolean",
+        "number",
+        "number",
+        "string",
+        "array",
+        "object",
+    ]

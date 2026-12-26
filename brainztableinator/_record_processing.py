@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from collections import Counter
 from typing import TYPE_CHECKING, Any, Protocol
@@ -68,10 +69,16 @@ _ENTITY_TYPE_ALIASES = {"release_group": "release-group"}
 RELEASE_GROUP_ENTITY_KIND = "master"
 
 # `identity_link_events.source_ref` is NOT NULL, and a load event names the dump it came from.
-# The producer's record messages do not yet carry one (only `extraction_complete` names the
-# dump `version`, after the records), so a record without `dump_version` is recorded under this
-# fixed value rather than under a guess at which dump it belonged to.
+# The producer stamps `dump_version` on every record message, but messages published before it
+# did (still possible in a dead-letter queue) carry none, so a record without `dump_version` is
+# recorded under this fixed value rather than under a guess at which dump it belonged to.
 UNVERSIONED_SOURCE_REF = "unversioned"
+
+# The shapes a MusicBrainz dump version takes: the producer's `YYYYMMDD`, and the dump
+# directory's `YYYYMMDD-HHMMSS`. For these, byte order is dump order, which is what the ordering
+# guard compares (`_persistence`, "Ordering"). Anything else is no version for ordering: a value
+# like `bench` would otherwise sort after every real dump and pin the row against them all.
+_DUMP_VERSION_SHAPE = re.compile(r"\d{8}(?:-\d{6})?")
 
 # Only pre-identifiers MusicBrainz events need this compatibility block. Current events carry
 # the producer's authoritative block, including its MusicBrainz provenance, unchanged.
@@ -142,6 +149,12 @@ def _source_ref(record: dict[str, Any]) -> str:
     return dump_version if isinstance(dump_version, str) and dump_version else UNVERSIONED_SOURCE_REF
 
 
+def _dump_version(record: dict[str, Any]) -> str | None:
+    """Return the dump version this record is ordered by, or `None` when it has no usable one."""
+    dump_version = record.get("dump_version")
+    return dump_version if isinstance(dump_version, str) and _DUMP_VERSION_SHAPE.fullmatch(dump_version) else None
+
+
 # `relations` and `external_links` are written, row for row, to `musicbrainz.relationships` and
 # `musicbrainz.external_links`, which is what every reader queries. Keeping them in the entity's
 # `data` document as well stored every relation twice and, for an artist with dozens of them, made
@@ -149,11 +162,51 @@ def _source_ref(record: dict[str, Any]) -> str:
 # catalog API and the graph enricher (which reads the message, not this column) were checked.
 _CHILD_ROW_KEYS = frozenset({"relations", "external_links"})
 
+
+def json_type_name(value: object) -> str:
+    """Name a decoded JSON value's type as JSON does, for a log line about a malformed message."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return type(value).__name__
+
+
+def malformed_child_rows(record: dict[str, Any]) -> str | None:
+    """Name the child-row field a record cannot be written with, or return `None` when it can.
+
+    `relations` and `external_links` may be absent, and otherwise must be an array of JSON objects:
+    the writers read each entry with `.get`. Any other shape fails the same way on every delivery,
+    so it is a verdict on the record, found before a connection or write slot is taken for it.
+    An explicit `null` is refused too: read as "no rows", it would let the purge delete the
+    record's stored relationships, and a dead letter vetoes the purge instead.
+    """
+    for key in sorted(_CHILD_ROW_KEYS):
+        if key not in record:
+            continue
+        rows = record[key]
+        if not isinstance(rows, list):
+            return f"{key}: must be an array of objects, not {json_type_name(rows)}"
+        for index, row in enumerate(rows):
+            if not isinstance(row, dict):
+                return f"{key}[{index}]: must be an object, not {json_type_name(row)}"
+    return None
+
+
 # `dump_version` is the envelope's, not the entity's: it names the dump the message came from and
 # changes every month for a record whose content did not, which is why the producer keeps it out of
 # the record's `sha256`. Stored in `data`, it made every reload look like a change to every entity,
 # so the upserts' no-op check could never skip one. It still reaches the link-change event as its
-# `source_ref` (see `_source_ref`), and no reader takes it from `data`.
+# `source_ref` (see `_source_ref`) and, once the schema carries the column, the row's own
+# `dump_version` (see `_dump_version`), and no reader takes it from `data`.
 _ENVELOPE_KEYS = frozenset({"dump_version"})
 
 _UNSTORED_KEYS = _CHILD_ROW_KEYS | _ENVELOPE_KEYS
@@ -324,7 +377,9 @@ class MusicBrainzRecordProcessor:
         links: list[dict[str, Any]],
     ) -> None:
         canonical_entity_type = _canonical_entity_type(entity_type)
-        rows = [(mbid, entity_type, link.get("url", ""), link.get("service", "")) for link in links if link.get("url") and link.get("service")]
+        rows = [
+            (mbid, canonical_entity_type, link.get("url", ""), link.get("service", "")) for link in links if link.get("url") and link.get("service")
+        ]
         with self._observer.flush(canonical_entity_type) as span:
             if not rows:
                 self._observer.record(canonical_entity_type, 0, 0.0, "skipped")
@@ -339,6 +394,35 @@ class MusicBrainzRecordProcessor:
                 raise
             self._observer.record(canonical_entity_type, len(rows), time.perf_counter() - started, "processed")
             self._observer.set_outcome(span, "processed")
+
+    async def _lock_and_check_stale(self, conn: Any, entity: str, mbid: str, dump_version: str | None) -> bool:
+        """Take the record lock, then report whether a newer dump already wrote this row.
+
+        The lock is the first statement of every message, so another message for the same MBID
+        that is still in flight finishes first, and everything this one reads afterwards
+        (the stored version here, the aliases, the stored Discogs id the identity ledger
+        compares against) is what that one committed. See `_persistence`, `lock_record`.
+
+        A record older than the stored row is acknowledged without a write: not the row, whose
+        upsert refuses it anyway, and not its relationships, external links, media edges or
+        aliases, which would otherwise bring back what the newer dump dropped and refresh the
+        `updated_at` the stale-row purge reads. See `_persistence`, "Ordering".
+        """
+        await self._writer.lock_record(conn, mbid)
+        stored = await self._writer.newer_stored_version(conn, entity, mbid, dump_version)
+        if stored is None:
+            return False
+        # Refused, but still upstream: a newer dump wrote the row. Its sighting keeps the entity
+        # out of the purge and counts toward the list's guard against `record_counts`.
+        await self._writer.mark_entity_seen(conn, entity, mbid)
+        logger.info(
+            "⏭️ Skipped a record older than the stored row",
+            entity=entity,
+            mbid=mbid,
+            dump_version=dump_version,
+            stored_dump_version=stored,
+        )
+        return True
 
     async def _native_id(self, conn: Any, entity_kind: str, mbid: str, discogs_id: Any) -> UUID | None:
         """Return the native catalog id this record belongs to, attaching to a Discogs item when it names one.
@@ -369,6 +453,9 @@ class MusicBrainzRecordProcessor:
 
     async def process_artist(self, conn: Any, record: dict[str, Any]) -> None:
         mbid = record.get("mbid", record.get("id", ""))
+        dump_version = _dump_version(record)
+        if await self._lock_and_check_stale(conn, "artist", mbid, dump_version):
+            return
         life_span = _life_span(record)
         gm_item_id = await self._native_id(conn, "artist", mbid, record.get("discogs_artist_id"))
         async with conn.pipeline():
@@ -394,12 +481,16 @@ class MusicBrainzRecordProcessor:
                     gm_item_id,
                 ),
                 _source_ref(record),
+                dump_version,
             )
             await self.insert_relationships(conn, mbid, "artist", record.get("relations", []))
             await self.insert_external_links(conn, mbid, "artist", record.get("external_links", []))
 
     async def process_label(self, conn: Any, record: dict[str, Any]) -> None:
         mbid = record.get("mbid", record.get("id", ""))
+        dump_version = _dump_version(record)
+        if await self._lock_and_check_stale(conn, "label", mbid, dump_version):
+            return
         life_span = _life_span(record)
         gm_item_id = await self._native_id(conn, "label", mbid, record.get("discogs_label_id"))
         async with conn.pipeline():
@@ -420,6 +511,7 @@ class MusicBrainzRecordProcessor:
                     gm_item_id,
                 ),
                 _source_ref(record),
+                dump_version,
             )
             await self.insert_relationships(conn, mbid, "label", record.get("relations", []))
             await self.insert_external_links(conn, mbid, "label", record.get("external_links", []))
@@ -527,8 +619,12 @@ class MusicBrainzRecordProcessor:
 
     async def process_release(self, conn: Any, record: dict[str, Any]) -> None:
         mbid = record.get("mbid", record.get("id", ""))
-        # First write of the transaction: concurrent releases that resolve to one Discogs
-        # release take the same lock before touching any row, so they serialize without a cycle.
+        dump_version = _dump_version(record)
+        if await self._lock_and_check_stale(conn, "release", mbid, dump_version):
+            return
+        # First write of the transaction, and the only lock taken after the record lock:
+        # concurrent releases that resolve to one Discogs release take the same lock before
+        # touching any row, and always in that order, so they serialize without a cycle.
         if record.get("discogs_release_id") is not None:
             await self._writer.lock_release_media(conn, str(record["discogs_release_id"]), MEDIA_SOURCE)
         gm_item_id = await self._native_id(conn, "release", mbid, record.get("discogs_release_id"))
@@ -551,6 +647,7 @@ class MusicBrainzRecordProcessor:
                     gm_item_id,
                 ),
                 _source_ref(record),
+                dump_version,
             )
             await self.write_release_media(conn, record, media)
             await self.insert_relationships(conn, mbid, "release", record.get("relations", []))
@@ -560,6 +657,9 @@ class MusicBrainzRecordProcessor:
 
     async def process_release_group(self, conn: Any, record: dict[str, Any]) -> None:
         mbid = record.get("mbid", record.get("id", ""))
+        dump_version = _dump_version(record)
+        if await self._lock_and_check_stale(conn, "release-group", mbid, dump_version):
+            return
         gm_item_id = await self._native_id(conn, RELEASE_GROUP_ENTITY_KIND, mbid, record.get("discogs_master_id"))
         async with conn.pipeline():
             await self._writer.upsert_release_group(
@@ -576,6 +676,7 @@ class MusicBrainzRecordProcessor:
                     gm_item_id,
                 ),
                 _source_ref(record),
+                dump_version,
             )
             await self.insert_relationships(conn, mbid, "release-group", record.get("relations", []))
             await self.insert_external_links(conn, mbid, "release-group", record.get("external_links", []))

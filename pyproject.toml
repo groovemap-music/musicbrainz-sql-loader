@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "groovemap-musicbrainz-sql-loader"
 version = "0.9.1"
-description = "Consume MusicBrainz events and load the complete dataset into GrooveMap PostgreSQL"
+description = "Consume MusicBrainz events and load MusicBrainz artists, labels, release groups and releases, with their relationships and external links, into GrooveMap PostgreSQL"
 authors = [{name = "Robert Wlodarczyk", email = "robert@simplicityguy.com"}]
 readme = "README.md"
 requires-python = ">=3.14,<3.15"
@@ -42,7 +42,7 @@ dev = [
     "build>=1.6.1",
     "commitizen>=4.19.2",
     "cyclonedx-bom>=7.5.0",
-    "groovemap-database-schema==0.13.0",
+    "groovemap-database-schema==0.19.0",
     "mypy>=2.4.0",
     "neo4j-rust-ext>=6.3.0.0",
     "pip-audit>=2.10.1",
@@ -53,6 +53,25 @@ dev = [
     "pytest-timeout>=2.4.0",
     "pytest-xdist>=3.8.0",
     "ruff>=0.17.1",
+]
+
+# Hatchling reads only .gitignore, so tracker and tool state hidden through .git/info/exclude
+# (.beads, .bh, .repowise, .100x, ...) would otherwise be packed into an sdist built on a
+# developer machine. An allowlist keeps the sdist the same wherever it is built.
+[tool.hatch.build.targets.sdist]
+include = [
+    "brainztableinator",
+    "contracts",
+    "tests",
+    "docs",
+    "scripts",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "pyproject.toml",
+    "uv.lock",
+    "Justfile",
+    "Dockerfile",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -71,7 +90,7 @@ override-dependencies = ["groovemap-runtime[otel,postgres,rabbitmq] @ git+https:
 
 [tool.uv.sources]
 groovemap-runtime = { git = "https://github.com/groovemap-music/python-libraries.git", rev = "a81314453ac6d72870d415567d0fac330e5a9278" }
-groovemap-database-schema = { git = "https://github.com/groovemap-music/database-schema.git", rev = "533204fad1505869a78372c795eb66481af18b93" }
+groovemap-database-schema = { git = "https://github.com/groovemap-music/database-schema.git", rev = "149f5d42e3bc554655f68c2ffc81f22742331d71" }
 
 [tool.ruff]
 extend-exclude = ["brainztableinator/catalog_contract.py"]
@@ -90,6 +109,8 @@ lines-after-imports = 2
 "brainztableinator/brainztableinator.py" = ["T201"]
 "tests/**/*.py" = ["PLC", "S105", "T201"]
 "scripts/*.py" = ["S108", "T201"]
+"tests/test_readme_run.py" = ["S603"]
+"tests/integration/test_readme_run.py" = ["S603", "S607"]
 
 [tool.mypy]
 python_version = "3.14"

@@ -3,7 +3,7 @@
 The import starts in
 [`musicbrainz-ingestion`](https://github.com/groovemap-music/musicbrainz-ingestion), which
 reads MusicBrainz JSONL dumps and publishes catalog events. `musicbrainz-sql-loader` is the
-PostgreSQL consumer for the complete MusicBrainz dataset. `musicbrainz-graph-enricher`
+PostgreSQL consumer for MusicBrainz artists, labels, release groups and releases, with their relationships and external links. `musicbrainz-graph-enricher`
 consumes the same fanout exchanges for graph enrichment; neither consumer is upstream of
 the other.
 
@@ -29,7 +29,8 @@ flowchart TD
 4. After all four files finish, the producer publishes `extraction_complete` to all four
    exchanges. Each delivered marker reasserts completion for its receiving stream and also
    starts or replaces its cancellation timer. Once all four streams have delivered it for
-   the same extraction, the loader runs the guarded child-row delete-reconciliation
+   the same extraction, the loader runs the guarded delete-reconciliation of the child rows and,
+   in `seen` mode, of the entities the extraction no longer carries,
    described in [File and extraction completion](file-completion-tracking.md#extraction_complete).
 5. When all four streams are marked complete and all four consumers have canceled, the
    loader closes its broker connection. The periodic queue checker later reconnects and
@@ -117,13 +118,66 @@ the event is part of the upsert statement, it commits or rolls back with the row
 extra round trip. A redelivered message finds its own id already stored, so reprocessing it
 writes nothing; the table's `identity_link_events_idempotence_key` is a backstop behind that.
 
-`source_ref` is the dump version. The producer's record messages do not carry one yet, only its
-`extraction_complete` signal does, so a record is read for `dump_version` and, absent that, is
-filed under `unversioned`.
+`source_ref` is the dump version. The producer stamps `dump_version` on every record message;
+a message published before it did (one still sitting in a dead-letter queue, say) carries none
+and is filed under `unversioned`.
 
-The loader's database role needs `INSERT` on `public.identity_link_events`. The statement reads
-the stored id without a row lock, so two messages for one MBID racing in separate transactions
-can record the earlier one's id as the later one's `before`.
+The loader's database role needs `INSERT` on `public.identity_link_events`.
+
+## One message per MBID at a time
+
+A consumer runs up to `POSTGRES_POOL_MAX_SIZE` deliveries at once, each in its own transaction,
+so two messages for one MBID (a replay, a re-run of the producer, a redelivery) can overlap. The
+first statement of every message is therefore a transaction-scoped advisory lock on its MBID,
+`pg_advisory_xact_lock(hashtextextended('mb:' || mbid, 0))`. A second message for the same MBID
+waits for the first to commit or roll back. The load runs at `READ COMMITTED`, where every
+statement reads what has committed when it starts, so everything the second message reads after
+the wait (the stored version, the aliases, the stored Discogs id its event compares against) is
+what the first one wrote.
+
+Without the lock, both messages read the row as it was before either wrote. Two versions published
+back to back then left the ledger with `1 -> 2` and `1 -> 3`, where the second event's `before` was
+an id the row no longer held. With it, the ledger records `1 -> 2` then `2 -> 3`. Messages for
+different MBIDs take different locks and never wait on each other.
+
+A release that names a Discogs release takes its `graph.issued_on` range lock right after the
+record lock. Every message takes the two in that order, so they cannot deadlock.
+
+The lock decides which message writes first, not which is newer. That is the ordering guard's job
+(below): with it on, an older message that waited on a newer one finds the newer version stored
+and writes nothing. With it off, the message that takes the lock last wins.
+
+## Out-of-order records
+
+A record can reach the loader after a newer one for the same MBID: a dead letter replayed after
+the next dump has loaded, or a redelivery. The no-op check compares values, not versions, so on
+its own it would write the older record back over the newer row, re-add the relationships and
+links the newer dump dropped, and record a link change MusicBrainz never made.
+
+The ordering guard stops that. Each entity row stores the `dump_version` of the dump that last
+changed it, and:
+
+- Before writing anything, the processor reads the stored version. If it is newer than the
+  record's, the record is acknowledged and nothing is written: not the row, its event, its
+  relationships, external links, media edges or aliases. The log line is `Skipped a record older
+  than the stored row`.
+- That read runs after the record lock (above), so a newer message for the same MBID that was
+  still in flight has committed by then and the older record writes none of its child rows.
+- The upsert's `UPDATE` repeats the test, as a backstop for the row and its event.
+- A record with the same or a newer version is written as before. The version is not part of the
+  no-op comparison, so an unchanged reload still writes nothing and the row keeps the version of
+  its last change. Every dump since then carried the same content, so this is enough.
+- Only versions shaped `YYYYMMDD` or `YYYYMMDD-HHMMSS` order a record. They are compared as bytes
+  (`COLLATE "C"`), which for these shapes is dump order. A record with no version, or another
+  shape, never replaces a row that has one: it predates the producer stamping versions. A row
+  with no version (written before the column existed) takes any record.
+
+The column belongs to `groovemap-database-schema`, and this loader issues no DDL. At startup it
+probes `information_schema` for a `text` `dump_version` on `musicbrainz.artists`, `labels`,
+`releases` and `release_groups`. If any table lacks it, the loader logs `Out-of-order guard
+disabled` and writes as before, without naming the column. Until then, purge rather than replay a
+dead letter once a newer dump has loaded (see
+[database resilience](database-resilience.md#purge-vetoes)).
 
 ## Catalogue identifier aliases
 
@@ -223,8 +277,7 @@ and whether the registration happened during recovery, and `close_rabbitmq_conne
 clearing it — see [Restart guarantees](#restart-guarantees) above.
 
 **Established cause (defect 2 — an unconfirmed cancellation holds the channel RPC lock).**
-The cancellation epic `gm-musicbrainz-sql-loader-i8v` records the deliberate local
-reproduction on 2026-09-28 and points to `gm-musicbrainz-sql-loader-35v` for the evidence.
+A deliberate local reproduction on 2026-09-28 established it.
 The loader used `await queue.cancel(consumer_tag, nowait=True)` on completion and shutdown.
 In the affected aiormq implementation, a nowait `Basic.Cancel` waits for a `CancelOk`
 that RabbitMQ never sends, holding the channel RPC lock without a timeout. The first
@@ -239,7 +292,7 @@ recovery defect fixed by `f9ef40d` on 2026-07-20 also predates the 2026-08-17 in
 is not its cause. The never-started detector remains valuable diagnostic instrumentation;
 it does not replace fixing the cancellation RPC.
 
-`gm-musicbrainz-sql-loader-i8v.1` changes both cancellation paths to wait for `cancel-ok`
+The cancellation fix changes both cancellation paths to wait for `cancel-ok`
 with bounded RPC/task deadlines. It retains uncertain tags, reports cancellation failure
 in health, and requests confirmed channel closure before recovery. The next extraction's
 first record clears that type's completion marker and old grace timer. Regression tests
@@ -247,8 +300,7 @@ exercise consecutive cancels on one channel, timeout recovery, next-run delivery
 races, truthful registration history, and actual SIGTERM teardown. See
 [Consumer cancellation and draining](consumer-cancellation.md).
 
-**Live incident closeout remains an operator action**, tracked in
-`gm-musicbrainz-sql-loader-35v` and its child work. The code change does not certify
+**Live incident closeout remains an operator action.** The code change does not certify
 production recovery or decide the fate of parked messages:
 
 1. Integrate and deploy the SQL-loader and graph-enricher cancellation fixes. Retain the
@@ -262,10 +314,10 @@ production recovery or decide the fate of parked messages:
    `groovemap-musicbrainz-brainzgraphinator-release-groups` each have `consumers > 0` and depths decrease across
    successive samples. A registration log or green application healthcheck alone is not
    proof that the broker subscriptions are alive and draining.
-4. Record broker samples, final message disposition, and the recovery outcome on the
-   incident bead. DLQ bounding remains the separate deployment policy work below.
+4. Record broker samples, final message disposition, and the recovery outcome with the
+   incident. DLQ bounding remains the separate deployment policy work below.
 
-DLQ bounding itself is [`gm-deployment-8mb`](https://github.com/groovemap-music/deployment): a
+DLQ bounding itself belongs to [the deployment repository](https://github.com/groovemap-music/deployment): a
 broker policy that bounds the classic DLQs directly (`.dlq` queues stay `x-queue-type: classic`
 here, matching every sibling catalog service — RabbitMQ cannot change an existing queue's type
 in place, and redeclaring an existing classic DLQ as quorum fails `PRECONDITION_FAILED` at
@@ -286,6 +338,6 @@ repository exposes the loader health endpoint on port `8002` (override with `HEA
 curl --fail http://localhost:8002/health
 ```
 
-Use `message_counts`, `active_consumers`, `completed_files`, and `current_task` in the
+Use `message_counts`, `active_consumers`, `completed_files`, `retrying_messages`, and `current_task` in the
 response to distinguish active, draining, idle, and stuck states. The deployment
 repository owns the exact Compose commands and service wiring.

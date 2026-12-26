@@ -14,13 +14,14 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import aio_pika
 import psycopg
 import pytest
 import pytest_asyncio
 from common import AsyncPostgreSQLPool, WriteAdmission
+from common.identifiers import IdentifierValidationError
 from groovemap_schema.postgres import create_postgres_schema
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
@@ -92,7 +93,10 @@ class Stack:
     deliveries: list[float] = field(default_factory=list)
 
     async def publish(self, body: dict[str, Any]) -> None:
-        message = aio_pika.Message(json.dumps(body).encode(), delivery_mode=aio_pika.DeliveryMode.PERSISTENT)
+        await self.publish_raw(json.dumps(body).encode())
+
+    async def publish_raw(self, body: bytes) -> None:
+        message = aio_pika.Message(body, delivery_mode=aio_pika.DeliveryMode.PERSISTENT)
         await self.channel.default_exchange.publish(message, routing_key=self.queue.name)
 
     async def signal(self, version: str = "20261105") -> None:
@@ -250,14 +254,113 @@ async def test_a_short_outage_loses_no_signal_and_the_deletes_reconcile(stack: S
     assert await stack.dead_letter_reason() is None
 
 
-async def test_an_unknown_exception_is_paced(stack: Stack) -> None:
+async def test_an_unknown_exception_is_dead_lettered_at_once(stack: Stack) -> None:
+    """Not a database failure, so it fails the same way every time: retried, it hid from the veto."""
+
     async def boom(_connection: Any, _data: dict[str, Any]) -> None:
         raise RuntimeError("not a database failure")
 
     with patch.dict(service.PROCESSORS, {"artists": boom}):
         await stack.publish({"id": str(uuid.uuid4()), "name": "poison"})
-        await asyncio.sleep(7)
-    assert 2 <= len(stack.deliveries) <= 4, f"record delivered {len(stack.deliveries)} times in 7 s"
+        assert await stack.dead_letter_reason() == "rejected"
+    assert len(stack.deliveries) == 1
+
+
+async def test_records_that_can_never_be_written_are_dead_lettered_at_once(stack: Stack) -> None:
+    """F4: the judge's nine poison shapes through the real artist processor and PostgreSQL.
+
+    Four of them (`[]`, `null`, a string `relations`, a `null` relation) used to loop for 500
+    requeues, each holding a delivery slot and logged as a database outage. Every one is now
+    dead-lettered on its first delivery, nothing waits out an outage backoff, and a good record
+    published behind them is written.
+    """
+
+    def artist(**fields: Any) -> bytes:
+        return json.dumps({"id": str(uuid.uuid4()), "name": "poison", **fields}).encode()
+
+    poison = [
+        b"not json",
+        json.dumps({"name": "no id"}).encode(),
+        json.dumps({"id": "not-a-uuid", "name": "bad id"}).encode(),
+        artist(name="nul\u0000byte"),
+        artist(discogs_artist_id="abc"),
+        b"[]",
+        b"null",
+        artist(relations="oops"),
+        artist(relations=[None]),
+    ]
+    good = str(uuid.uuid4())
+    wait = AsyncMock()
+    with patch.object(service.outage_backoff, "wait", wait):
+        for body in poison:
+            await stack.publish_raw(body)
+
+        async def all_dead() -> bool:
+            return await _DEAD_LETTERS_WAITING("artists") == len(poison)
+
+        await until(all_dead, 20)
+        await stack.publish({"id": good, "name": "Good"})
+
+        async def written() -> bool:
+            async with await psycopg.AsyncConnection.connect(stack.dsn) as connection:
+                cursor = await connection.execute("SELECT name FROM musicbrainz.artists WHERE mbid = %s", (good,))
+                return await cursor.fetchone() == ("Good",)
+
+        await until(written, 10)
+    wait.assert_not_awaited()
+    assert len(stack.deliveries) == len(poison) + 1, "a poison record was delivered more than once"
+    await stack.queue.declare()
+    assert stack.queue.declaration_result.message_count == 0
+    purge = service.stale_row_purge
+    assert purge is not None
+    assert purge.retrying == frozenset()
+
+
+async def test_a_record_the_validator_rejects_vetoes_the_run(stack: Stack) -> None:
+    """F2, first half: the shared validator's verdict dead-letters the record, so the purge holds."""
+
+    async def reject(_connection: Any, _data: dict[str, Any]) -> None:
+        raise IdentifierValidationError("identifiers_version", "must be '1'")
+
+    with patch.dict(service.PROCESSORS, {"artists": reject}):
+        await stack.publish({"id": str(uuid.uuid4()), "name": "R1"})
+
+        async def dead() -> bool:
+            return await _DEAD_LETTERS_WAITING("artists") == 1
+
+        await until(dead, 10)
+        await stack.signal()
+        await _settled(stack)
+    assert len(stack.deliveries) == 2
+    assert await stack.rows() == 3
+    assert await stack.vetoed() == ["artists"]
+
+
+async def test_a_record_still_retrying_when_the_signal_lands_vetoes_the_run(stack: Stack) -> None:
+    """F2, second half: a requeued record waits out its backoff unacked while the signal latches."""
+    attempts: list[str] = []
+
+    async def fail_once(_connection: Any, data: dict[str, Any]) -> None:
+        attempts.append(data["id"])
+        if len(attempts) == 1:
+            raise psycopg.OperationalError("server closed the connection unexpectedly")
+
+    with patch.dict(service.PROCESSORS, {"artists": fail_once}):
+        await stack.publish({"id": str(uuid.uuid4()), "name": "R1"})
+        await stack.signal()
+        await _settled(stack)
+        assert len(attempts) == 1, "the signal must settle while R1 is still in its backoff"
+        assert await stack.rows() == 3
+        assert await stack.vetoed() == ["artists"]
+
+        async def recovered() -> bool:
+            return len(attempts) == 2
+
+        await until(recovered, 30)
+    purge = service.stale_row_purge
+    assert purge is not None
+    assert purge.retrying == frozenset()
+    assert await stack.dead_letter_reason() is None
 
 
 async def test_a_persistent_failure_dead_letters_at_the_budget(stack: Stack) -> None:
@@ -406,10 +509,25 @@ async def test_a_rejected_record_still_vetoes_the_run(stack: Stack) -> None:
 
 
 async def test_the_grace_timer_cannot_strand_a_signal_in_backoff(stack: Stack) -> None:
-    """file_complete arms the timer, the signal waits out a failure past it, the consumer stays."""
+    """file_complete arms the timer, the signal waits out a failure past it, the consumer stays.
+
+    The purge commit is not the end of the signal's handling: the derived refresh and the veto
+    report run after it, and only then is the timer re-armed. The report is held open here so the
+    test always sees that gap, rather than only when the machine is busy enough to widen it.
+    """
+    report = service._report_purge_vetoes
+    reporting = asyncio.Event()
+    release = asyncio.Event()
+
+    async def held_report() -> None:
+        reporting.set()
+        await release.wait()
+        await report()
+
     await stack.proxy.cut()
     with (
         patch.object(service, "CONSUMER_CANCEL_DELAY", 3),
+        patch.object(service, "_report_purge_vetoes", held_report),
         patch.dict(service.queues, {"artists": stack.queue}),
         patch.dict(service.consumer_tags, {"artists": stack.tag}),
     ):
@@ -428,4 +546,12 @@ async def test_the_grace_timer_cannot_strand_a_signal_in_backoff(stack: Stack) -
             return await stack.rows() == 2
 
         await until(reconciled, 70)
-        assert "artists" in service.consumer_cancel_tasks, "landing the signal did not re-arm the grace timer"
+        await asyncio.wait_for(reporting.wait(), 10)
+        assert "artists" not in service.consumer_cancel_tasks, "the timer was re-armed before the signal finished landing"
+        release.set()
+        try:
+            # The handler re-arms the timer on its way out; ``until`` polls on this loop, so it sees
+            # the 3 s timer before that timer can fire and remove itself.
+            await until(armed, 10)
+        except TimeoutError:
+            pytest.fail("landing the signal did not re-arm the grace timer")

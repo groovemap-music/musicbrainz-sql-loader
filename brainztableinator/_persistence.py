@@ -6,7 +6,7 @@ from typing import Any, Protocol
 from psycopg.errors import DataError
 from psycopg.types.json import Jsonb
 
-from brainztableinator._seen_lists import EXTERNAL_LINK_SEEN_APPEND, RELATIONSHIP_SEEN_APPEND, ReloadMode
+from brainztableinator._seen_lists import ENTITY_SEEN_APPENDS, EXTERNAL_LINK_SEEN_APPEND, RELATIONSHIP_SEEN_APPEND, ReloadMode
 
 
 # The relationship conflict target is database-schema's `musicbrainz.relationships_key` unique index:
@@ -74,17 +74,18 @@ EXTERNAL_LINK_SEEN_INSERT = _EXTERNAL_LINK_INSERT + "DO NOTHING"
 
 
 # Each entity write is one statement that skips an unchanged row without writing or locking it.
-# The MusicBrainz entity tables are not purged, so nothing reads their `updated_at` as evidence that
-# a reload saw the row, and rewriting an unchanged row only cost WAL, a dead tuple and, for
-# `musicbrainz.releases`, a pass through the identity ledger's capture trigger. `src` holds the
+# Nothing reads an entity's `updated_at` as evidence that a reload saw the row: the sighting is the
+# MBID appended to the entity's seen list (`mark_entity_seen`), and rewriting an unchanged row only
+# cost WAL, a dead tuple and, for `musicbrainz.releases`, a pass through the identity ledger's
+# capture trigger. `src` holds the
 # record's values once, typed as the table declares them. `updated` rewrites the row only when some
 # column differs from the stored one (`jsonb` compares semantically, so key order does not count as a
 # change), and `inserted` adds the row only when there is none: `ON CONFLICT DO NOTHING` takes no lock
 # on the existing row, where `DO UPDATE ... WHERE` would lock, dirty and log every page it skipped.
 # When the row exists and differs, `inserted` meets it (or the version `updated` just wrote) and does
-# nothing, so at most one of the two returns a row. Two messages inserting the same new MBID at once
-# both reach `DO NOTHING` after the first commits, and the second's values wait for the next reload;
-# both come from one extraction, so they carry the same record.
+# nothing, so at most one of the two returns a row. Two messages for the same new MBID never
+# insert at once: the record lock (`lock_record`) makes the second wait for the first to commit,
+# and it then finds that row and updates it like any other.
 #
 # The Identity Ledger's live half rides on the same statement. A load that changes an existing row's
 # Discogs id records the change in `public.identity_link_events`, so the event commits or rolls back
@@ -106,11 +107,48 @@ EXTERNAL_LINK_SEEN_INSERT = _EXTERNAL_LINK_INSERT + "DO NOTHING"
 # `entity_kind` is the value `provider_aliases` holds for the MusicBrainz row: `master` for a
 # release group, as `_record_processing.RELEASE_GROUP_ENTITY_KIND` states.
 #
-# `old` takes no row lock: a lock taken inside this statement could be skipped as
-# self-modified if `updated` ran first, and taking it in a statement of its own would add the
-# round trip this design avoids. Two messages for one MBID racing in separate transactions can
-# therefore record the earlier one's stored id as the later one's `before`. Each message is one
-# transaction, so the one `event_at` per transaction never collides within the idempotence key.
+# `old` takes no row lock of its own: a lock taken inside this statement could be skipped as
+# self-modified if `updated` ran first. What keeps it true is the record lock (`lock_record`):
+# every `process_*` takes a transaction-scoped advisory lock on the MBID as its first statement,
+# so two messages for one MBID, which a consumer runs as concurrent transactions, never overlap.
+# The second waits for the first to commit, and because the transaction runs at READ COMMITTED,
+# where each statement takes a fresh snapshot, every statement after the wait (the stale check,
+# the alias reads, this write) sees what the first committed. `old` is then the id the first
+# message stored, never the id both read before either wrote, so the ledger records each change
+# as it happened rather than a `1 -> 3` jump over a `2` that was stored and replaced. Each
+# message is one transaction, so the one `event_at` per transaction never collides within the
+# idempotence key.
+#
+# **Ordering.** A message can arrive after a newer one for the same MBID: a dead letter replayed
+# once the next dump has loaded, or a redelivery that lost a race. The value comparison above
+# cannot tell older from newer, so without more it writes the older record back over the newer
+# row and dates a link change that never happened. The versioned spelling of the statement
+# closes that. `src` carries the record's `dump_version` as one more column, `updated` writes the
+# row only when that version is at least the stored one, and `inserted` stores it with a new row.
+# The version is never part of the no-op comparison, because it changes every dump for a record
+# whose content did not: an unchanged row keeps the version of the dump that last changed it,
+# and that is enough. Every dump between that one and the newest carried the same content, so a
+# late message from any of them is a no-op anyway, and one from before it is refused.
+#
+# The comparison is text under the `C` collation, so it is byte order whatever the database's
+# collation is. The record processor only hands over a version shaped `YYYYMMDD` or
+# `YYYYMMDD-HHMMSS` (`_record_processing._dump_version`), and for those byte order is dump
+# order. A message with no usable version compares as unknown, so it never replaces a versioned
+# row: it was published before the producer stamped versions, which makes it older than any row
+# that has one. A row with no version (written before the column existed, or by such a message)
+# takes any message, as every row did before.
+#
+# The guard keeps the row and the ledger right. The record processor also asks
+# `newer_stored_version` before it writes anything, so a stale message writes no relationship,
+# external link, media edge or alias either. It asks after taking the record lock, so a newer
+# message for the same MBID that is still in flight has committed by then and the older one sees
+# its version: two messages of different dumps racing in the same instant write the newer one's
+# row and child rows, whichever reaches the lock first.
+#
+# The lock orders the messages but cannot tell which is newer, so the final row is right only
+# with the guard on. Without it (a schema that does not declare `dump_version` yet) the last
+# message to take the lock wins, which is the delivery order unless two deliveries for one MBID
+# are in flight together and the later one reaches the lock first.
 
 
 class DuplicateMediumError(DataError):
@@ -133,17 +171,37 @@ class _EntityTable:
     columns: tuple[tuple[str, str], ...]
 
 
-def _entity_write(entity: _EntityTable) -> str:
-    """Return the no-op-skipping write of one entity row, with its link-change event."""
-    names = [name for name, _type in entity.columns]
-    compared = [name for name in names if name != "mbid"]
+# The column each entity row records its dump in. `groovemap-database-schema` owns it, as it owns
+# every DDL statement against these tables; the versioned statements are used only once
+# `dump_version_columns_present` has found it on all four.
+DUMP_VERSION_COLUMN = "dump_version"
+DUMP_VERSION_COLUMN_TYPE = "text"
+
+
+def _entity_write(entity: _EntityTable, *, versioned: bool) -> str:
+    """Return the no-op-skipping write of one entity row, with its link-change event.
+
+    The versioned spelling also stores the record's dump version and refuses to replace a row
+    written from a newer dump (see "Ordering" above).
+    """
+    columns = (*entity.columns, (DUMP_VERSION_COLUMN, "text")) if versioned else entity.columns
+    names = [name for name, _type in columns]
+    compared = [name for name, _type in entity.columns if name != "mbid"]
+    assigned = [*compared, DUMP_VERSION_COLUMN] if versioned else compared
+    ordered = (
+        f"AND (t.{DUMP_VERSION_COLUMN} IS NULL OR (src.{DUMP_VERSION_COLUMN} IS NOT NULL "
+        f'AND src.{DUMP_VERSION_COLUMN} >= t.{DUMP_VERSION_COLUMN} COLLATE "C")) '
+        if versioned
+        else ""
+    )
     link = entity.link_column
     return (
-        f"WITH src ({', '.join(names)}) AS (VALUES ({', '.join(f'%s::{type_}' for _name, type_ in entity.columns)})), "  # noqa: S608 -- module constants only
+        f"WITH src ({', '.join(names)}) AS (VALUES ({', '.join(f'%s::{type_}' for _name, type_ in columns)})), "  # noqa: S608 -- module constants only
         f"old AS (SELECT {link} FROM {entity.table} WHERE mbid = %s), "
-        f"updated AS (UPDATE {entity.table} AS t SET {', '.join(f'{name} = src.{name}' for name in compared)}, updated_at = NOW() "
+        f"updated AS (UPDATE {entity.table} AS t SET {', '.join(f'{name} = src.{name}' for name in assigned)}, updated_at = NOW() "
         f"FROM src WHERE t.mbid = src.mbid "
         f"AND ({', '.join(f't.{name}' for name in compared)}) IS DISTINCT FROM ({', '.join(f'src.{name}' for name in compared)}) "
+        f"{ordered}"
         f"RETURNING t.mbid, t.{link}), "
         f"inserted AS (INSERT INTO {entity.table} ({', '.join(names)}) SELECT {', '.join(names)} FROM src "
         f"ON CONFLICT (mbid) DO NOTHING RETURNING mbid, {link}), "
@@ -160,104 +218,175 @@ def _entity_write(entity: _EntityTable) -> str:
     )
 
 
-ARTIST_WRITE = _entity_write(
-    _EntityTable(
-        "musicbrainz.artists",
-        "artist",
-        "discogs_artist_id",
-        (
-            ("mbid", "uuid"),
-            ("name", "text"),
-            ("sort_name", "text"),
-            ("type", "text"),
-            ("gender", "text"),
-            ("begin_date", "text"),
-            ("end_date", "text"),
-            ("ended", "boolean"),
-            ("area", "text"),
-            ("begin_area", "text"),
-            ("end_area", "text"),
-            ("disambiguation", "text"),
-            ("discogs_artist_id", "bigint"),
-            ("aliases", "jsonb"),
-            ("tags", "jsonb"),
-            ("data", "jsonb"),
-            ("gm_item_id", "uuid"),
-        ),
-    )
+_ARTIST_TABLE = _EntityTable(
+    "musicbrainz.artists",
+    "artist",
+    "discogs_artist_id",
+    (
+        ("mbid", "uuid"),
+        ("name", "text"),
+        ("sort_name", "text"),
+        ("type", "text"),
+        ("gender", "text"),
+        ("begin_date", "text"),
+        ("end_date", "text"),
+        ("ended", "boolean"),
+        ("area", "text"),
+        ("begin_area", "text"),
+        ("end_area", "text"),
+        ("disambiguation", "text"),
+        ("discogs_artist_id", "bigint"),
+        ("aliases", "jsonb"),
+        ("tags", "jsonb"),
+        ("data", "jsonb"),
+        ("gm_item_id", "uuid"),
+    ),
 )
 
-LABEL_WRITE = _entity_write(
-    _EntityTable(
-        "musicbrainz.labels",
-        "label",
-        "discogs_label_id",
-        (
-            ("mbid", "uuid"),
-            ("name", "text"),
-            ("type", "text"),
-            ("label_code", "integer"),
-            ("begin_date", "text"),
-            ("end_date", "text"),
-            ("ended", "boolean"),
-            ("area", "text"),
-            ("disambiguation", "text"),
-            ("discogs_label_id", "bigint"),
-            ("data", "jsonb"),
-            ("gm_item_id", "uuid"),
-        ),
-    )
+_LABEL_TABLE = _EntityTable(
+    "musicbrainz.labels",
+    "label",
+    "discogs_label_id",
+    (
+        ("mbid", "uuid"),
+        ("name", "text"),
+        ("type", "text"),
+        ("label_code", "integer"),
+        ("begin_date", "text"),
+        ("end_date", "text"),
+        ("ended", "boolean"),
+        ("area", "text"),
+        ("disambiguation", "text"),
+        ("discogs_label_id", "bigint"),
+        ("data", "jsonb"),
+        ("gm_item_id", "uuid"),
+    ),
 )
 
-RELEASE_WRITE = _entity_write(
-    _EntityTable(
-        "musicbrainz.releases",
-        "release",
-        "discogs_release_id",
-        (
-            ("mbid", "uuid"),
-            ("name", "text"),
-            ("barcode", "text"),
-            ("status", "text"),
-            ("release_group_mbid", "uuid"),
-            ("discogs_release_id", "bigint"),
-            ("media", "jsonb"),
-            ("data", "jsonb"),
-            ("gm_item_id", "uuid"),
-        ),
-    )
+_RELEASE_TABLE = _EntityTable(
+    "musicbrainz.releases",
+    "release",
+    "discogs_release_id",
+    (
+        ("mbid", "uuid"),
+        ("name", "text"),
+        ("barcode", "text"),
+        ("status", "text"),
+        ("release_group_mbid", "uuid"),
+        ("discogs_release_id", "bigint"),
+        ("media", "jsonb"),
+        ("data", "jsonb"),
+        ("gm_item_id", "uuid"),
+    ),
 )
 
-RELEASE_GROUP_WRITE = _entity_write(
-    _EntityTable(
-        "musicbrainz.release_groups",
-        "master",
-        "discogs_master_id",
-        (
-            ("mbid", "uuid"),
-            ("name", "text"),
-            ("type", "text"),
-            ("secondary_types", "jsonb"),
-            ("first_release_date", "text"),
-            ("disambiguation", "text"),
-            ("discogs_master_id", "bigint"),
-            ("data", "jsonb"),
-            ("gm_item_id", "uuid"),
-        ),
-    )
+_RELEASE_GROUP_TABLE = _EntityTable(
+    "musicbrainz.release_groups",
+    "master",
+    "discogs_master_id",
+    (
+        ("mbid", "uuid"),
+        ("name", "text"),
+        ("type", "text"),
+        ("secondary_types", "jsonb"),
+        ("first_release_date", "text"),
+        ("disambiguation", "text"),
+        ("discogs_master_id", "bigint"),
+        ("data", "jsonb"),
+        ("gm_item_id", "uuid"),
+    ),
 )
+
+# Keyed by the record processor's entity names. Each table has two spellings of its write, as the
+# relationship upserts do: `False` for a schema whose probe found no `dump_version`, `True` once it
+# has, so the loader names no column the schema has not declared.
+ENTITY_TABLES: dict[str, _EntityTable] = {
+    "artist": _ARTIST_TABLE,
+    "label": _LABEL_TABLE,
+    "release": _RELEASE_TABLE,
+    "release-group": _RELEASE_GROUP_TABLE,
+}
+
+ARTIST_WRITES: dict[bool, str] = {versioned: _entity_write(_ARTIST_TABLE, versioned=versioned) for versioned in (False, True)}
+LABEL_WRITES: dict[bool, str] = {versioned: _entity_write(_LABEL_TABLE, versioned=versioned) for versioned in (False, True)}
+RELEASE_WRITES: dict[bool, str] = {versioned: _entity_write(_RELEASE_TABLE, versioned=versioned) for versioned in (False, True)}
+RELEASE_GROUP_WRITES: dict[bool, str] = {versioned: _entity_write(_RELEASE_GROUP_TABLE, versioned=versioned) for versioned in (False, True)}
+
+# The stored version when it is newer than the message's, and no row otherwise: the exact
+# complement of the versioned `updated` CTE's ordering test. The parameters are the MBID, then the
+# message's version twice.
+_NEWER_STORED_VERSIONS: dict[str, str] = {
+    kind: (
+        f"SELECT {DUMP_VERSION_COLUMN} FROM {entity.table} WHERE mbid = %s::uuid AND {DUMP_VERSION_COLUMN} IS NOT NULL "  # noqa: S608 -- module constants only
+        f'AND (%s::text IS NULL OR %s::text < {DUMP_VERSION_COLUMN} COLLATE "C")'
+    )
+    for kind, entity in ENTITY_TABLES.items()
+}
+
+# The record lock: one transaction-scoped advisory lock per MBID, keyed on its canonical text so
+# an upper-case spelling of the same UUID takes the same lock. See `lock_record`.
+RECORD_LOCK = "SELECT pg_advisory_xact_lock(hashtextextended('mb:' || %s::uuid::text, 0))"
+
+_COLUMN_TYPE = "SELECT data_type FROM information_schema.columns WHERE table_schema = %s AND table_name = %s AND column_name = %s"
+
+
+async def dump_version_columns_present(connection_pool: Any, logger: Any) -> bool:
+    """Report whether every MusicBrainz entity table carries the `dump_version` the ordering guard keys on.
+
+    This loader issues no DDL; `groovemap-database-schema` declares the column. Until it does, and
+    this repository's pin is promoted, the probe answers `False`, the writes keep their unversioned
+    spelling, and an older message that arrives after a newer one still overwrites the row. Only a
+    `text` column is accepted: the guard compares versions as text, and another type would compare
+    differently or reject the parameter.
+    """
+    missing: list[str] = []
+    wrong_type: dict[str, str] = {}
+    async with connection_pool.connection() as conn, conn.cursor() as cursor:
+        for name in (entity.table for entity in ENTITY_TABLES.values()):
+            schema, table = name.split(".", 1)
+            await cursor.execute(_COLUMN_TYPE, (schema, table, DUMP_VERSION_COLUMN))
+            row = await cursor.fetchone()
+            if not row or not row[0]:
+                missing.append(name)
+            elif row[0] != DUMP_VERSION_COLUMN_TYPE:
+                wrong_type[name] = str(row[0])
+
+    if missing:
+        logger.warning(
+            f"⚠️ Out-of-order guard disabled — {DUMP_VERSION_COLUMN} is absent on {', '.join(missing)}; "
+            "a record older than the stored row still overwrites it, so purge rather than replay a dead letter "
+            "once a newer dump has loaded",
+            missing=missing,
+            column=DUMP_VERSION_COLUMN,
+        )
+        return False
+    if wrong_type:
+        logger.error(
+            f"🛑 Out-of-order guard disabled — {DUMP_VERSION_COLUMN} is declared "
+            f"{', '.join(f'{table} as {declared}' for table, declared in sorted(wrong_type.items()))}, not {DUMP_VERSION_COLUMN_TYPE}",
+            wrong_type=wrong_type,
+            column=DUMP_VERSION_COLUMN,
+        )
+        return False
+    return True
 
 
 class MusicBrainzWriter(Protocol):
     """Database operations required by MusicBrainz record processing."""
 
-    async def upsert_artist(self, conn: Any, values: tuple[Any, ...], source_ref: str) -> None: ...
+    async def lock_record(self, conn: Any, mbid: str) -> None: ...
 
-    async def upsert_label(self, conn: Any, values: tuple[Any, ...], source_ref: str) -> None: ...
+    async def mark_entity_seen(self, conn: Any, entity: str, mbid: str) -> None: ...
 
-    async def upsert_release(self, conn: Any, values: tuple[Any, ...], source_ref: str) -> None: ...
+    async def newer_stored_version(self, conn: Any, entity: str, mbid: str, dump_version: str | None) -> str | None: ...
 
-    async def upsert_release_group(self, conn: Any, values: tuple[Any, ...], source_ref: str) -> None: ...
+    async def upsert_artist(self, conn: Any, values: tuple[Any, ...], source_ref: str, dump_version: str | None = None) -> None: ...
+
+    async def upsert_label(self, conn: Any, values: tuple[Any, ...], source_ref: str, dump_version: str | None = None) -> None: ...
+
+    async def upsert_release(self, conn: Any, values: tuple[Any, ...], source_ref: str, dump_version: str | None = None) -> None: ...
+
+    async def upsert_release_group(self, conn: Any, values: tuple[Any, ...], source_ref: str, dump_version: str | None = None) -> None: ...
 
     async def insert_relationships(self, conn: Any, rows: list[tuple[Any, ...]]) -> None: ...
 
@@ -275,7 +404,13 @@ class MusicBrainzWriter(Protocol):
 class PostgreSQLMusicBrainzWriter:
     """Execute the MusicBrainz schema's entity-specific write statements."""
 
-    def __init__(self, refresh_updated_at: bool = False, reload_mode: ReloadMode = ReloadMode.TOUCH) -> None:
+    def __init__(
+        self,
+        refresh_updated_at: bool = False,
+        reload_mode: ReloadMode = ReloadMode.TOUCH,
+        version_guard: bool = False,
+        entity_seen_lists: bool = False,
+    ) -> None:
         # `updated_at` on musicbrainz.relationships and musicbrainz.external_links, and the
         # `loader_seen` lists, belong to groovemap-database-schema, which owns every DDL
         # statement against them. This loader issues no DDL, so the clauses that name them are
@@ -283,6 +418,12 @@ class PostgreSQLMusicBrainzWriter:
         # against an older schema. See `_reconciliation` and `_seen_lists`.
         self._refresh_updated_at = refresh_updated_at
         self._reload_mode = reload_mode
+        # The same holds for `dump_version` on the four entity tables: the ordering guard is on
+        # only once `dump_version_columns_present` has seen the column.
+        self._version_guard = version_guard
+        # And for the four entity lists (`loader_seen.musicbrainz_<kind>`): appended to only once
+        # `entity_seen_lists_present` has seen them, in a mode that appends.
+        self._entity_seen_lists = entity_seen_lists
 
     @property
     def refresh_updated_at(self) -> bool:
@@ -302,25 +443,96 @@ class PostgreSQLMusicBrainzWriter:
         """Set the mode the startup probe resolved; `touch` unless the schema carries the seen lists."""
         self._reload_mode = mode
 
-    async def upsert_artist(self, conn: Any, values: tuple[Any, ...], source_ref: str) -> None:
-        params = (*values[:13], Jsonb(values[13]), Jsonb(values[14]), Jsonb(values[15]), values[16], values[0], source_ref)
-        async with conn.cursor() as cursor:
-            await cursor.execute(ARTIST_WRITE, params)
+    @property
+    def version_guard(self) -> bool:
+        """Whether entity writes store `dump_version` and refuse a record older than the stored row."""
+        return self._version_guard
 
-    async def upsert_label(self, conn: Any, values: tuple[Any, ...], source_ref: str) -> None:
-        params = (*values[:10], Jsonb(values[10]), values[11], values[0], source_ref)
-        async with conn.cursor() as cursor:
-            await cursor.execute(LABEL_WRITE, params)
+    def set_version_guard(self, enabled: bool) -> None:
+        """Enable the ordering guard once the startup probe has found `dump_version` on every entity table."""
+        self._version_guard = enabled
 
-    async def upsert_release(self, conn: Any, values: tuple[Any, ...], source_ref: str) -> None:
-        params = (*values[:6], Jsonb(values[6]), Jsonb(values[7]), values[8], values[0], source_ref)
-        async with conn.cursor() as cursor:
-            await cursor.execute(RELEASE_WRITE, params)
+    @property
+    def entity_seen_lists(self) -> bool:
+        """Whether every entity message appends its MBID to its entity's seen list."""
+        return self._entity_seen_lists
 
-    async def upsert_release_group(self, conn: Any, values: tuple[Any, ...], source_ref: str) -> None:
-        params = (*values[:3], Jsonb(values[3]), *values[4:7], Jsonb(values[7]), values[8], values[0], source_ref)
+    def set_entity_seen_lists(self, enabled: bool) -> None:
+        """Enable the entity appends once the startup probe has found the four entity lists."""
+        self._entity_seen_lists = enabled
+
+    async def mark_entity_seen(self, conn: Any, entity: str, mbid: str) -> None:
+        """Append this message's MBID to its entity's seen list, in the message's transaction.
+
+        Called on every path a record that names an entity takes, the write and the refusal of a
+        record older than the stored row alike: each says the entity is still upstream. The append
+        commits or rolls back with the message, so a record that fails leaves no sighting, and its
+        dead letter or retry vetoes the purge. Nothing without the lists.
+        """
+        if not self._entity_seen_lists:
+            return
         async with conn.cursor() as cursor:
-            await cursor.execute(RELEASE_GROUP_WRITE, params)
+            await cursor.execute(ENTITY_SEEN_APPENDS[entity], (mbid,))
+
+    async def lock_record(self, conn: Any, mbid: str) -> None:
+        """Serialize every message for one MBID until this transaction commits or rolls back.
+
+        Each consumer runs several deliveries at once, each in its own transaction, so two
+        messages for one MBID (a replay, a re-run of the producer, a redelivery) can overlap.
+        Unlocked, both read the stored row from before either wrote: the later one records the
+        earlier one's `before` in the identity ledger, and the stale check of an older one misses
+        the newer one still in flight. The caller takes this lock before any other statement of
+        the message, so the second message waits for the first to finish and every statement it
+        runs afterwards reads what the first committed (see "Ordering" above).
+
+        Taken before `lock_release_media` and never after it, and one transaction holds one record
+        lock, so the two locks are always acquired in the same order and cannot close a cycle.
+        The key carries no entity type: MBIDs are unique across MusicBrainz, and a collision of
+        two keys only makes one message wait for an unrelated one.
+        """
+        async with conn.cursor() as cursor:
+            await cursor.execute(RECORD_LOCK, (mbid,))
+
+    async def newer_stored_version(self, conn: Any, entity: str, mbid: str, dump_version: str | None) -> str | None:
+        """Return the stored row's dump version when it is newer than this message's, else `None`.
+
+        `None` also when the guard is off, without a round trip, so the caller writes as before.
+        """
+        if not self._version_guard:
+            return None
+        async with conn.cursor() as cursor:
+            await cursor.execute(_NEWER_STORED_VERSIONS[entity], (mbid, dump_version, dump_version))
+            row = await cursor.fetchone()
+        return None if row is None else str(row[0])
+
+    async def _write_entity(
+        self, conn: Any, entity: str, writes: dict[bool, str], params: tuple[Any, ...], source_ref: str, dump_version: str | None
+    ) -> None:
+        """Execute one entity write: `src`'s values (with the version when guarded), the lookup's MBID, the `source_ref`.
+
+        Then append the MBID to the entity's seen list, changed or not.
+        """
+        if self._version_guard:
+            params = (*params, dump_version)
+        async with conn.cursor() as cursor:
+            await cursor.execute(writes[self._version_guard], (*params, params[0], source_ref))
+        await self.mark_entity_seen(conn, entity, params[0])
+
+    async def upsert_artist(self, conn: Any, values: tuple[Any, ...], source_ref: str, dump_version: str | None = None) -> None:
+        params = (*values[:13], Jsonb(values[13]), Jsonb(values[14]), Jsonb(values[15]), values[16])
+        await self._write_entity(conn, "artist", ARTIST_WRITES, params, source_ref, dump_version)
+
+    async def upsert_label(self, conn: Any, values: tuple[Any, ...], source_ref: str, dump_version: str | None = None) -> None:
+        params = (*values[:10], Jsonb(values[10]), values[11])
+        await self._write_entity(conn, "label", LABEL_WRITES, params, source_ref, dump_version)
+
+    async def upsert_release(self, conn: Any, values: tuple[Any, ...], source_ref: str, dump_version: str | None = None) -> None:
+        params = (*values[:6], Jsonb(values[6]), Jsonb(values[7]), values[8])
+        await self._write_entity(conn, "release", RELEASE_WRITES, params, source_ref, dump_version)
+
+    async def upsert_release_group(self, conn: Any, values: tuple[Any, ...], source_ref: str, dump_version: str | None = None) -> None:
+        params = (*values[:3], Jsonb(values[3]), *values[4:7], Jsonb(values[7]), values[8])
+        await self._write_entity(conn, "release-group", RELEASE_GROUP_WRITES, params, source_ref, dump_version)
 
     async def insert_relationships(self, conn: Any, rows: list[tuple[Any, ...]]) -> None:
         """Write one message's relationships, then append every one of them to the seen list.
@@ -424,10 +636,11 @@ class PostgreSQLMusicBrainzWriter:
         second writer wait for the first to commit, then prune what it wrote and insert its own,
         so the last committer's edges win. The lock is released by commit or rollback.
 
-        Callers take it before any other write in the transaction. Every writer of the range
-        then acquires it first, so waiting on it can never close a cycle with row locks held
-        by another writer of the same range. One message holds at most one such lock, because
-        one transaction processes one release; taking it again is a no-op.
+        Callers take it before any write in the transaction, right after the record lock
+        (`lock_record`), which is the only lock held before it. Every writer of the range
+        acquires the two in that order, so waiting on it can never close a cycle with row locks
+        or a record lock held by another writer of the same range. One message holds at most one
+        such lock, because one transaction processes one release; taking it again is a no-op.
         """
         async with conn.cursor() as cursor:
             await cursor.execute(

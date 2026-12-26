@@ -11,7 +11,15 @@ from common.config import (
     resolve_postgres_pool_sizes,
 )
 
-from brainztableinator._seen_lists import DEFAULT_KEEPER_INTERVAL_S, DEFAULT_RELOAD_MODE, ReloadMode, parse_keeper_interval, parse_reload_mode
+from brainztableinator._seen_lists import (
+    DEFAULT_KEEPER_INTERVAL_S,
+    DEFAULT_RELOAD_MODE,
+    DEFAULT_SEEN_MIN_FRACTION,
+    ReloadMode,
+    parse_keeper_interval,
+    parse_reload_mode,
+    parse_seen_min_fraction,
+)
 
 
 DEFAULT_HEALTH_PORT = 8002
@@ -49,6 +57,9 @@ class MusicBrainzSQLLoaderConfig:
     reload_mode: ReloadMode = DEFAULT_RELOAD_MODE
     # Seconds between the loader's checks for a seen list whose registry row a PostgreSQL reset took.
     seen_list_check_interval: float = DEFAULT_KEEPER_INTERVAL_S
+    # The share of an extraction's `record_counts` each entity list must hold before a seen-mode
+    # purge runs; below it the whole purge is vetoed. See `_seen_lists.DEFAULT_SEEN_MIN_FRACTION`.
+    seen_min_fraction: float = DEFAULT_SEEN_MIN_FRACTION
 
     @classmethod
     def from_env(cls) -> MusicBrainzSQLLoaderConfig:
@@ -75,6 +86,7 @@ class MusicBrainzSQLLoaderConfig:
         health_port = _resolve_health_port()
         reload_mode = parse_reload_mode(getenv("RELOAD_MODE"))
         seen_list_check_interval = parse_keeper_interval(getenv("SEEN_LIST_CHECK_INTERVAL"))
+        seen_min_fraction = parse_seen_min_fraction(getenv("SEEN_MIN_FRACTION"))
         pool_min, pool_max = resolve_postgres_pool_sizes(default_min=2, default_max=12)
         return cls(
             amqp_connection=_build_amqp_url(),
@@ -87,6 +99,7 @@ class MusicBrainzSQLLoaderConfig:
             health_port=health_port,
             reload_mode=reload_mode,
             seen_list_check_interval=seen_list_check_interval,
+            seen_min_fraction=seen_min_fraction,
         )
 
 

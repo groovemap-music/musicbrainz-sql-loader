@@ -18,6 +18,13 @@ if TYPE_CHECKING:
 MODULE = "brainztableinator.brainztableinator"
 
 
+@pytest.fixture(autouse=True)
+def _no_cli_arguments() -> Iterator[None]:
+    """cli() reads sys.argv; under pytest that is pytest's own command line, not the service's."""
+    with patch.object(sys, "argv", ["musicbrainz-sql-loader"]):
+        yield
+
+
 @pytest.fixture
 def started() -> Iterator[dict[str, Any]]:
     """Patch everything main() touches before the AMQP loop; expose the doubles."""
@@ -37,6 +44,7 @@ def started() -> Iterator[dict[str, Any]]:
         patch(f"{MODULE}.AsyncResilientRabbitMQ", return_value=manager),
         patch(f"{MODULE}.MusicBrainzSQLLoaderConfig") as config_class,
         patch(f"{MODULE}.reconciliation_columns_present", AsyncMock(return_value=False)),
+        patch(f"{MODULE}.dump_version_columns_present", AsyncMock(return_value=False)),
         patch(f"{MODULE}.shutdown_requested", False),
         patch("asyncio.sleep", AsyncMock()),
     ):

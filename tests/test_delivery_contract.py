@@ -107,6 +107,95 @@ async def test_invalid_input_is_rejected_once(body: bytes) -> None:
     assert delivery.calls == [("nack", False)]
 
 
+_POISON_ID = "550e8400-e29b-41d4-a716-446655440000"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "logged"),
+    [
+        pytest.param(b"[]", {"body_type": "array"}, id="array"),
+        pytest.param(b"null", {"body_type": "null"}, id="null"),
+        pytest.param(b'"artist"', {"body_type": "string"}, id="string"),
+        pytest.param(b"7", {"body_type": "number"}, id="number"),
+        pytest.param(b"true", {"body_type": "boolean"}, id="boolean"),
+        pytest.param(
+            f'{{"id":"{_POISON_ID}","relations":"oops"}}'.encode(),
+            {"error": "relations: must be an array of objects, not string"},
+            id="relations-string",
+        ),
+        pytest.param(
+            f'{{"id":"{_POISON_ID}","relations":[null]}}'.encode(),
+            {"error": "relations[0]: must be an object, not null"},
+            id="relations-null-entry",
+        ),
+        pytest.param(
+            f'{{"id":"{_POISON_ID}","relations":null}}'.encode(),
+            {"error": "relations: must be an array of objects, not null"},
+            id="relations-null",
+        ),
+        pytest.param(
+            f'{{"id":"{_POISON_ID}","external_links":{{"url":"https://example.com"}}}}'.encode(),
+            {"error": "external_links: must be an array of objects, not object"},
+            id="external-links-object",
+        ),
+        pytest.param(
+            f'{{"id":"{_POISON_ID}","external_links":[{{"url":"https://example.com","service":"homepage"}},"x"]}}'.encode(),
+            {"error": "external_links[1]: must be an object, not string"},
+            id="external-links-string-entry",
+        ),
+    ],
+)
+async def test_a_record_that_can_never_be_written_is_dead_lettered_at_once(body: bytes, logged: dict[str, str]) -> None:
+    """F4: these looped for 500 requeues, logged as a database outage, holding a delivery slot.
+
+    Each is rejected by name before a connection or write slot is taken, the purge is told before
+    the broker, and nothing waits out a backoff meant for an outage.
+    """
+    delivery = StrictDelivery(body)
+    pool, _ = _pool()
+    processor = AsyncMock()
+    wait = AsyncMock()
+    purge = MagicMock()
+    with (
+        patch.object(service, "shutdown_requested", False),
+        patch.object(service, "connection_pool", pool),
+        patch.dict(service.PROCESSORS, {"artists": processor}),
+        patch.object(service, "stale_row_purge", purge),
+        patch.object(service.outage_backoff, "wait", wait),
+        patch.object(service, "logger") as logger,
+    ):
+        result = await service.on_data_message(delivery, "artists")  # type: ignore[arg-type]
+
+    assert result == DeliveryResult(Settlement.REJECT, "failed", "ValidationError")
+    assert delivery.calls == [("nack", False)]
+    wait.assert_not_awaited()
+    pool.connection.assert_not_called()
+    processor.assert_not_awaited()
+    purge.record_dead_letter.assert_called_with("artists")
+    purge.record_retry.assert_not_called()
+    assert any(logged.items() <= call.kwargs.items() for call in logger.error.call_args_list), logger.error.call_args_list
+
+
+@pytest.mark.asyncio
+async def test_well_formed_child_rows_reach_the_write() -> None:
+    """The shape check refuses only what cannot be written: empty and absent lists pass."""
+    body = f'{{"id":"{_POISON_ID}","relations":[],"external_links":[{{"url":"https://example.com","service":"homepage"}}]}}'.encode()
+    delivery = StrictDelivery(body)
+    pool, _ = _pool()
+    processor = AsyncMock()
+    with (
+        patch.object(service, "shutdown_requested", False),
+        patch.object(service, "connection_pool", pool),
+        patch.dict(service.PROCESSORS, {"artists": processor}),
+        patch.object(service, "message_counts", {"artists": 0}),
+        patch.object(service, "last_message_time", {"artists": 0.0}),
+    ):
+        result = await service.on_data_message(delivery, "artists")  # type: ignore[arg-type]
+    assert result == DeliveryResult(Settlement.ACK, "processed")
+    processor.assert_awaited_once()
+
+
 @pytest.mark.asyncio
 async def test_unknown_entity_is_rejected_once() -> None:
     delivery = StrictDelivery()
@@ -134,7 +223,8 @@ async def test_database_outage_waits_then_requeues_once() -> None:
 
 
 @pytest.mark.asyncio
-async def test_unknown_failure_waits_before_it_requeues() -> None:
+async def test_unknown_failure_is_dead_lettered_at_once() -> None:
+    """Only a database outage is retried: retried, a bad record hid from the purge veto."""
     delivery = StrictDelivery()
     pool = MagicMock()
     pool.connection.side_effect = RuntimeError("unexpected")
@@ -145,9 +235,9 @@ async def test_unknown_failure_waits_before_it_requeues() -> None:
         patch.object(service.outage_backoff, "wait", wait),
     ):
         result = await service.on_data_message(delivery, "artists")  # type: ignore[arg-type]
-    assert result == DeliveryResult(Settlement.REQUEUE, "transient", "RuntimeError")
-    wait.assert_awaited_once()
-    assert delivery.calls == [("nack", True)]
+    assert result == DeliveryResult(Settlement.REJECT, "deterministic", "RuntimeError")
+    wait.assert_not_awaited()
+    assert delivery.calls == [("nack", False)]
 
 
 @pytest.mark.asyncio
@@ -207,7 +297,12 @@ async def test_settlement_failure_is_visible_without_false_success_or_retry() ->
         (ProgramLimitExceeded("index row size exceeds btree maximum"), FailureKind.DETERMINISTIC),
         (DataError("data"), FailureKind.DETERMINISTIC),
         (IntegrityError("integrity"), FailureKind.DETERMINISTIC),
-        (RuntimeError("unknown"), FailureKind.TRANSIENT),
+        # Only a database that is down is worth a retry. Anything else fails the same way on every
+        # delivery, and retried it sat in its live queue where the purge veto could not see it.
+        (RuntimeError("unknown"), FailureKind.DETERMINISTIC),
+        (ValueError("identifiers_version: must be '1'"), FailureKind.DETERMINISTIC),
+        (KeyError("name"), FailureKind.DETERMINISTIC),
+        (service.ReconciliationFailed("artists"), FailureKind.TRANSIENT),
     ],
 )
 def test_local_failure_classifier_preserves_policy(error: Exception, kind: FailureKind) -> None:
@@ -215,7 +310,7 @@ def test_local_failure_classifier_preserves_policy(error: Exception, kind: Failu
     assert classifier(error) is kind
 
 
-@pytest.mark.parametrize("error", [OperationalError("operation"), RuntimeError("unknown"), service.ReconciliationFailed("artists")])
+@pytest.mark.parametrize("error", [OperationalError("operation"), service.DatabaseUnavailableError("pool"), service.ReconciliationFailed("artists")])
 def test_a_spent_budget_turns_a_transient_failure_into_a_rejection(error: Exception) -> None:
     assert service._MusicBrainzFailureClassifier("artists", service.MAX_REQUEUES)(error) is FailureKind.DETERMINISTIC
     assert service._MusicBrainzFailureClassifier("artists", service.MAX_REQUEUES - 1)(error) is FailureKind.TRANSIENT
@@ -300,3 +395,70 @@ async def test_the_wait_really_waits_on_every_call_whatever_failed(error: Except
         started = perf_counter()
         await classifier.wait_before_requeue()
     assert perf_counter() - started >= MIN_PACED_WAIT_S
+
+
+class _KeyedDelivery(StrictDelivery):
+    def __init__(self, body: bytes = VALID_BODY, message_id: str | None = None) -> None:
+        super().__init__(body)
+        self.message_id = message_id
+
+
+def _health_state() -> Any:
+    """Isolate the retry tally and give health a pool so status is not 'starting'."""
+    return (
+        patch.object(service, "shutdown_requested", False),
+        patch.object(service, "retrying_keys", {t: set() for t in service.MUSICBRAINZ_DATA_TYPES}),
+        patch.object(service, "last_retry_error_type", None),
+        patch.object(service, "consumer_tags", dict.fromkeys(service.MUSICBRAINZ_DATA_TYPES, "tag")),
+        patch.object(service, "message_counts", dict.fromkeys(service.MUSICBRAINZ_DATA_TYPES, 0)),
+        patch.object(service, "last_message_time", dict.fromkeys(service.MUSICBRAINZ_DATA_TYPES, 0.0)),
+        patch.object(service.outage_backoff, "wait", AsyncMock()),
+    )
+
+
+@pytest.mark.asyncio
+async def test_health_reports_retrying_messages_and_clears_on_success_and_dead_letter() -> None:
+    pool, _ = _pool()
+    failing = MagicMock()
+    failing.connection.side_effect = OperationalError("password=hunter2 host=db.internal offline")
+    other_id = "650e8400-e29b-41d4-a716-446655440001"
+    body_two = f'{{"id":"{other_id}","name":"Two"}}'.encode()
+    p = _health_state()
+    with p[0], p[1], p[2], p[3], p[4], p[5], p[6], patch.object(service, "connection_pool", failing):
+        idle = service.get_health_data()
+        assert idle["current_task"] == "Idle - waiting for messages"
+        assert idle["retrying_messages"]["artists"] == 0
+        assert idle["last_error_type"] is None
+
+        first, second = _KeyedDelivery(), _KeyedDelivery(body_two)
+        await service.on_data_message(first, "artists")  # type: ignore[arg-type]
+        await service.on_data_message(second, "artists")  # type: ignore[arg-type]
+        # The same record failing again is still one message in retry.
+        await service.on_data_message(_KeyedDelivery(), "artists")  # type: ignore[arg-type]
+
+        health = service.get_health_data()
+        assert health["status"] == "healthy"
+        assert health["current_task"] == "Retrying 2 messages"
+        assert health["retrying_messages"] == {"artists": 2, "labels": 0, "release-groups": 0, "releases": 0}
+        assert health["last_error_type"] == "OperationalError"
+        assert "hunter2" not in repr(health)
+        assert "db.internal" not in repr(health)
+
+        # One succeeds.
+        with patch.object(service, "connection_pool", pool), patch.dict(service.PROCESSORS, {"artists": AsyncMock()}):
+            await service.on_data_message(_KeyedDelivery(), "artists")  # type: ignore[arg-type]
+        service.last_message_time["artists"] = 0.0  # a success within 10 s reads as "Processing"
+        health = service.get_health_data()
+        assert health["retrying_messages"]["artists"] == 1
+        assert health["current_task"] == "Retrying 1 message"
+
+        # The other is dead-lettered once it fails permanently.
+        broken = MagicMock()
+        broken.connection.side_effect = RuntimeError("boom")
+        with patch.object(service, "connection_pool", broken):
+            result = await service.on_data_message(_KeyedDelivery(body_two), "artists")  # type: ignore[arg-type]
+        assert result.settlement is Settlement.REJECT
+        health = service.get_health_data()
+        assert health["retrying_messages"]["artists"] == 0
+        assert health["last_error_type"] is None
+        assert health["current_task"] == "Idle - waiting for messages"

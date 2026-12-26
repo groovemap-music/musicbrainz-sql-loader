@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import pytest
 from common import DeliveryResult, Settlement, WriteAdmission
 
+from brainztableinator._persistence import RECORD_LOCK
 from brainztableinator.brainztableinator import (
     PROCESSORS,
     StartupError,
@@ -108,6 +109,14 @@ def _make_mock_conn():
     return mock_conn, mock_cursor
 
 
+def _writes(mock_cursor: Any) -> list[Any]:
+    """The cursor's `execute` calls after the record lock every processor takes first."""
+    calls = mock_cursor.execute.call_args_list
+    assert calls, "the processor executed nothing"
+    assert calls[0][0][0] == RECORD_LOCK, "the record lock must be the processor's first statement"
+    return [call for call in calls[1:] if not call[0][0].startswith("SELECT pg_advisory_xact_lock")]
+
+
 # ===========================================================================
 # Process function tests
 # ===========================================================================
@@ -131,7 +140,7 @@ class TestProcessArtist:
         await process_artist(mock_conn, record)
 
         mock_cursor.execute.assert_called()
-        call_args = mock_cursor.execute.call_args_list[0]
+        call_args = _writes(mock_cursor)[0]
         sql = call_args[0][0]
         assert "INSERT INTO musicbrainz.artists" in sql
         assert "ON CONFLICT (mbid) DO NOTHING" in sql
@@ -166,8 +175,8 @@ class TestProcessArtist:
 
         # The entity upsert uses execute(); relationships and external links are each
         # batched into a single executemany() to keep the transaction short.
-        assert mock_cursor.execute.call_count == 1
-        assert "INSERT INTO musicbrainz.artists" in mock_cursor.execute.call_args_list[0][0][0]
+        assert len(_writes(mock_cursor)) == 1
+        assert "INSERT INTO musicbrainz.artists" in _writes(mock_cursor)[0][0][0]
         assert mock_cursor.executemany.call_count == 2
 
         rel_sql = mock_cursor.executemany.call_args_list[0][0][0]
@@ -194,7 +203,7 @@ class TestProcessLabel:
         await process_label(mock_conn, record)
 
         mock_cursor.execute.assert_called()
-        call_args = mock_cursor.execute.call_args_list[0]
+        call_args = _writes(mock_cursor)[0]
         sql = call_args[0][0]
         assert "INSERT INTO musicbrainz.labels" in sql
         assert "ON CONFLICT (mbid) DO NOTHING" in sql
@@ -217,7 +226,7 @@ class TestProcessRelease:
         await process_release(mock_conn, record)
 
         mock_cursor.execute.assert_called()
-        call_args = mock_cursor.execute.call_args_list[0]
+        call_args = _writes(mock_cursor)[0]
         sql = call_args[0][0]
         assert "INSERT INTO musicbrainz.releases" in sql
         assert "ON CONFLICT (mbid) DO NOTHING" in sql
@@ -245,7 +254,7 @@ class TestProcessRelease:
 
         await process_release(mock_conn, record)
 
-        sql = mock_cursor.execute.call_args_list[0][0][0]
+        sql = _writes(mock_cursor)[0][0][0]
         assert "media" in sql
         assert "media = src.media" in sql
         assert "t.media" in sql.split("IS DISTINCT FROM")[0]
@@ -310,7 +319,7 @@ class TestProcessRelease:
 
         await process_release(mock_conn, record)
 
-        params = mock_cursor.execute.call_args_list[0][0][1]
+        params = _writes(mock_cursor)[0][0][1]
         # (mbid, name, barcode, status, release_group_mbid, discogs_release_id, media, data)
         assert params[6].obj == media_block
         assert params[6].obj is media_block
@@ -329,7 +338,7 @@ class TestProcessRelease:
 
         await process_release(mock_conn, record)
 
-        params = mock_cursor.execute.call_args_list[0][0][1]
+        params = _writes(mock_cursor)[0][0][1]
         media = params[6].obj
         assert media["families"] == ["vinyl"]
         assert len(media["items"]) == 1
@@ -344,7 +353,7 @@ class TestProcessRelease:
 
         await process_release(mock_conn, record)
 
-        params = mock_cursor.execute.call_args_list[0][0][1]
+        params = _writes(mock_cursor)[0][0][1]
         media = params[6].obj
         assert media["items"] == []
         assert media["families"] == []
@@ -363,10 +372,10 @@ class TestProcessRelease:
         }
 
         await process_release(mock_conn, record)
-        first_media = mock_cursor.execute.call_args_list[0][0][1][6].obj
+        first_media = _writes(mock_cursor)[0][0][1][6].obj
 
         await process_release(mock_conn, record)
-        second_media = mock_cursor.execute.call_args_list[1][0][1][6].obj
+        second_media = _writes(mock_cursor)[1][0][1][6].obj
 
         assert first_media == second_media
 
@@ -392,7 +401,7 @@ class TestProcessReleaseGroup:
         await process_release_group(mock_conn, record)
 
         mock_cursor.execute.assert_called()
-        call_args = mock_cursor.execute.call_args_list[0]
+        call_args = _writes(mock_cursor)[0]
         sql = call_args[0][0]
         assert "INSERT INTO musicbrainz.release_groups" in sql
         assert "ON CONFLICT (mbid) DO NOTHING" in sql
@@ -427,8 +436,8 @@ class TestProcessReleaseGroup:
 
         # The entity upsert uses execute(); relationships and external links are each
         # batched into a single executemany() to keep the transaction short.
-        assert mock_cursor.execute.call_count == 1
-        assert "INSERT INTO musicbrainz.release_groups" in mock_cursor.execute.call_args_list[0][0][0]
+        assert len(_writes(mock_cursor)) == 1
+        assert "INSERT INTO musicbrainz.release_groups" in _writes(mock_cursor)[0][0][0]
         assert mock_cursor.executemany.call_count == 2
 
         rel_sql = mock_cursor.executemany.call_args_list[0][0][0]
@@ -692,6 +701,18 @@ class TestInsertExternalLinks:
         assert "INSERT INTO musicbrainz.external_links" in sql
         assert "ON CONFLICT (mbid, entity_type, service_name, url) DO UPDATE SET url = EXCLUDED.url" in sql
         assert len(params) == 2
+
+    @pytest.mark.asyncio
+    async def test_insert_external_links_canonicalizes_release_group_entity_type(self):
+        """A non-canonical 'release_group' is written as 'release-group', the same spelling
+        relationships use, so one entity's links never split across two spellings."""
+        mock_conn, mock_cursor = _make_mock_conn()
+        links = [{"url": "https://example.com", "service": "official homepage"}]
+
+        await _insert_external_links(mock_conn, "rg-mbid-1", "release_group", links)
+
+        row = mock_cursor.executemany.call_args[0][1][0]
+        assert row[1] == "release-group"
 
     @pytest.mark.asyncio
     async def test_insert_external_links_filters_invalid_rows(self):
@@ -2598,8 +2619,8 @@ class TestOnDataMessageExtended:
 
     @pytest.mark.asyncio
     @patch("brainztableinator.brainztableinator.shutdown_requested", False)
-    async def test_handles_generic_exception_nack_with_requeue(self) -> None:
-        """Test generic exception triggers nack with requeue."""
+    async def test_handles_generic_exception_nack_without_requeue(self) -> None:
+        """A non-database exception is dead-lettered at once, where the purge veto sees it."""
         mock_message = AsyncMock()
         mock_message.body = json.dumps({"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}).encode()
 
@@ -2620,18 +2641,20 @@ class TestOnDataMessageExtended:
         ):
             await on_data_message(mock_message, "artists")
 
-        mock_message.nack.assert_called_once_with(requeue=True)
+        mock_message.nack.assert_called_once_with(requeue=False)
 
     @pytest.mark.asyncio
     @patch("brainztableinator.brainztableinator.shutdown_requested", False)
     async def test_nack_failure_is_visible_and_not_retried(self) -> None:
         """A terminal broker failure propagates without a second settlement attempt."""
+        from psycopg.errors import OperationalError
+
         mock_message = AsyncMock()
         mock_message.body = json.dumps({"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}).encode()
         mock_message.nack.side_effect = Exception("Nack failed")
 
         mock_pool = MagicMock()
-        mock_pool.connection.side_effect = Exception("Connection failed")
+        mock_pool.connection.side_effect = OperationalError("Connection failed")
 
         with (
             patch("brainztableinator.brainztableinator.connection_pool", mock_pool),
@@ -3017,7 +3040,7 @@ class TestProcessLabelRelationshipsAndLinks:
         await process_label(mock_conn, record)
 
         # Entity upsert via execute(); relationships batched via a single executemany().
-        assert mock_cursor.execute.call_count == 1
+        assert len(_writes(mock_cursor)) == 1
         mock_cursor.executemany.assert_called_once()
         assert "musicbrainz.relationships" in mock_cursor.executemany.call_args[0][0]
 
@@ -3037,7 +3060,7 @@ class TestProcessLabelRelationshipsAndLinks:
         await process_label(mock_conn, record)
 
         # Entity upsert via execute(); external links batched via a single executemany().
-        assert mock_cursor.execute.call_count == 1
+        assert len(_writes(mock_cursor)) == 1
         mock_cursor.executemany.assert_called_once()
         assert "musicbrainz.external_links" in mock_cursor.executemany.call_args[0][0]
 
@@ -3057,7 +3080,7 @@ class TestProcessLabelRelationshipsAndLinks:
         await process_release(mock_conn, record)
 
         # Entity upsert via execute(); relationships batched via a single executemany().
-        assert mock_cursor.execute.call_count == 1
+        assert len(_writes(mock_cursor)) == 1
         mock_cursor.executemany.assert_called_once()
         assert "musicbrainz.relationships" in mock_cursor.executemany.call_args[0][0]
 
@@ -3077,7 +3100,7 @@ class TestProcessLabelRelationshipsAndLinks:
         await process_release(mock_conn, record)
 
         # Entity upsert via execute(); external links batched via a single executemany().
-        assert mock_cursor.execute.call_count == 1
+        assert len(_writes(mock_cursor)) == 1
         mock_cursor.executemany.assert_called_once()
         assert "musicbrainz.external_links" in mock_cursor.executemany.call_args[0][0]
 
