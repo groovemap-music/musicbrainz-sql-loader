@@ -101,11 +101,9 @@ extraction had begun, so that whole reload could never be intact (the reference 
 2026-11-30 PostgreSQL 19 upgrade). The shadow comparison and the not-intact veto log carry `opened_at`: null means the
 registry row is gone.
 
-To run the seen-list integration tests before the persistence pin carries `loader_seen`, install a
-database-schema checkout that does into the environment and run without syncing:
-`uv pip install --no-deps <database-schema checkout>`, then
-`TEST_DATABASE_URL=... uv run --no-sync pytest tests/integration/test_reload_seen_lists.py tests/integration/test_entity_reconciliation.py`, then
-`uv sync --frozen` to restore the pin. Against the pinned schema those tests skip.
+The pinned database-schema (0.19.0) carries `loader_seen` and the entity lists, so
+`TEST_DATABASE_URL=... uv run pytest tests/integration/test_reload_seen_lists.py tests/integration/test_entity_reconciliation.py`
+runs them against it. Against a schema without the lists those tests skip.
 
 The promoted [catalog-event contract](../contracts/catalog-events/v1/contract.json) is the
 authority for entity vocabulary, exchange names, queue templates, and producer provenance.

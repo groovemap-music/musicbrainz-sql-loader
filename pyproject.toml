@@ -40,7 +40,7 @@ dev = [
     "build>=1.6.1",
     "commitizen>=4.19.2",
     "cyclonedx-bom>=7.5.0",
-    "groovemap-database-schema==0.13.0",
+    "groovemap-database-schema==0.19.0",
     "mypy>=2.4.0",
     "neo4j-rust-ext>=6.3.0.0",
     "pip-audit>=2.10.1",
@@ -86,7 +86,7 @@ override-dependencies = ["groovemap-runtime[otel,postgres,rabbitmq] @ git+https:
 
 [tool.uv.sources]
 groovemap-runtime = { git = "https://github.com/groovemap-music/python-libraries.git", rev = "c440b6f8c23850ab20eb2851d4603cb63a58ce91" }
-groovemap-database-schema = { git = "https://github.com/groovemap-music/database-schema.git", rev = "533204fad1505869a78372c795eb66481af18b93" }
+groovemap-database-schema = { git = "https://github.com/groovemap-music/database-schema.git", rev = "149f5d42e3bc554655f68c2ffc81f22742331d71" }
 
 [tool.ruff]
 extend-exclude = ["brainztableinator/catalog_contract.py"]

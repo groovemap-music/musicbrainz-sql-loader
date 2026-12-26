@@ -5,8 +5,9 @@ v1 (dump 20261101, Discogs id 100) is delivered again. Before the ordering guard
 to v1 and `public.identity_link_events` gained a `link_changed` 200 -> 100 dated by the replay, a
 change MusicBrainz never made. With the guard on, the stale record writes nothing.
 
-The pinned schema does not declare `musicbrainz.*.dump_version` yet (database-schema adds it), so
-each test adds the column inside its own transaction, which is rolled back with everything else.
+The pinned schema (database-schema 0.19.0) declares `musicbrainz.*.dump_version`. Each test still
+adds it with `IF NOT EXISTS` inside its own transaction, so the suite also runs against an older
+schema; the addition is rolled back with everything else.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ V3 = "20270101"
 
 
 async def _add_dump_version_columns(conn: psycopg.AsyncConnection[Any]) -> None:
-    """Stand in for database-schema's column until the pin carries it; rolled back with the test."""
+    """Make sure the column is there, whichever schema the test database carries; rolled back with the test."""
     for entity in ENTITY_TABLES.values():
         await conn.execute(f"ALTER TABLE {entity.table} ADD COLUMN IF NOT EXISTS dump_version TEXT")
 
@@ -164,8 +165,8 @@ async def test_the_probe_reads_the_real_schema(database_url: str) -> None:
     pool = AsyncPostgreSQLPool(connection_params=conninfo_to_dict(database_url), max_retries=1)
     await pool.initialize()
     try:
-        # The pinned schema does not declare the column yet; when the pin carries it, this flips.
-        assert await dump_version_columns_present(pool, _NullLogger()) is False
+        # The pinned schema (database-schema 0.19.0) declares the column on all four entity tables.
+        assert await dump_version_columns_present(pool, _NullLogger()) is True
     finally:
         await pool.close()
 
