@@ -37,6 +37,8 @@ Issues = "https://github.com/groovemap-music/musicbrainz-sql-loader/issues"
 
 [dependency-groups]
 dev = [
+    # The pinned parity reference still imports orjson; only tests need its compatibility shim.
+    "meteorjson[orjson]>=3.13.0,<4",
     "build>=1.6.1",
     "commitizen>=4.19.2",
     "cyclonedx-bom>=7.5.0",
@@ -59,16 +61,16 @@ packages = ["brainztableinator"]
 [tool.uv]
 exclude-newer = "7 days"
 # Admit only the vetted security-fix release; retain the default cooldown otherwise.
-exclude-newer-package = { meteorjson = "2026-12-10T00:00:00Z" }
+exclude-newer-package = { meteorjson = "2026-12-10T00:00:00Z", meteorjson-orjson = "2026-12-10T00:00:00Z" }
 # The schema producer's historical runtime URL is immutable; its dev dependency must resolve
 # against this loader's active tested runtime rather than force two revisions into one env.
 # An override also replaces this project's own requirement, so it lists exactly the extras the
 # loader runs with: anything more would enter the `--no-dev` locked set the image installs. The
 # schema producer's `neo4j` extra is therefore declared as a dev dependency below.
-override-dependencies = ["groovemap-runtime[otel,postgres,rabbitmq] @ git+https://github.com/groovemap-music/python-libraries.git@c440b6f8c23850ab20eb2851d4603cb63a58ce91"]
+override-dependencies = ["groovemap-runtime[otel,postgres,rabbitmq] @ git+https://github.com/groovemap-music/python-libraries.git@a81314453ac6d72870d415567d0fac330e5a9278"]
 
 [tool.uv.sources]
-groovemap-runtime = { git = "https://github.com/groovemap-music/python-libraries.git", rev = "c440b6f8c23850ab20eb2851d4603cb63a58ce91" }
+groovemap-runtime = { git = "https://github.com/groovemap-music/python-libraries.git", rev = "a81314453ac6d72870d415567d0fac330e5a9278" }
 groovemap-database-schema = { git = "https://github.com/groovemap-music/database-schema.git", rev = "533204fad1505869a78372c795eb66481af18b93" }
 
 [tool.ruff]

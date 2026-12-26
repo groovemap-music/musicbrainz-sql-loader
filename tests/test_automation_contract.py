@@ -5,23 +5,22 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).parent.parent
-AUTOMATION_CI_REVISION = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
-AUTOMATION_RELEASE_REVISION = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
-PYTHON_LIBRARIES_REVISION = "c440b6f8c23850ab20eb2851d4603cb63a58ce91"
+# A pin is '@<40 lowercase hex> # vX.Y.Z'. The revision itself is not asserted: a release bump moves it, and
+# scripts/check_automation_pin.py (tests/test_automation_pin.py) proves it is the commit its tag names.
+PIN = r"([0-9a-f]{40}) # (v[0-9]+\.[0-9]+\.[0-9]+)$"
+PYTHON_LIBRARIES_REVISION = "a81314453ac6d72870d415567d0fac330e5a9278"
 
 
 def test_reusable_workflows_are_immutably_pinned() -> None:
-    expected = {
-        "ci.yml": ("reusable-ci.yml", AUTOMATION_CI_REVISION),
-        "release.yml": ("reusable-release.yml", AUTOMATION_RELEASE_REVISION),
-    }
-    for name, (reusable_name, revision) in expected.items():
+    expected = {"ci.yml": "reusable-ci.yml", "release.yml": "reusable-release.yml"}
+    for name, reusable_name in expected.items():
         workflow = (ROOT / ".github" / "workflows" / name).read_text()
         refs = re.findall(
-            rf"uses: groovemap-music/automation/\.github/workflows/{reusable_name}@([^\s]+)",
+            rf"^ *uses: groovemap-music/automation/\.github/workflows/{reusable_name}@{PIN}",
             workflow,
+            re.MULTILINE,
         )
-        assert refs == [revision]
+        assert len(refs) == 1
         assert "groovemap-music/.github/" not in workflow
         assert "secrets: inherit" not in workflow
 
@@ -33,7 +32,7 @@ def test_dependabot_pull_requests_run_the_ordinary_required_ci_graph() -> None:
     assert "schedule:" in workflow
     assert "workflow_dispatch:" in workflow
     jobs = workflow.split("jobs:\n", 1)[1]
-    assert re.findall(r"^  ([a-zA-Z0-9_-]+):\s*$", jobs, re.MULTILINE) == ["required", "parity"]
+    assert re.findall(r"^  ([a-zA-Z0-9_-]+):\s*$", jobs, re.MULTILINE) == ["required", "automation-pin", "parity"]
     assert "jobs:\n  required:" in workflow
     assert "github.actor" not in workflow.lower()
     assert "dependabot" not in workflow.lower()
@@ -170,6 +169,38 @@ def test_publication_hygiene_runs_the_fetched_pinned_recipe() -> None:
     setup = justfile.split("\nsetup:\n", 1)[1].split("\n\n", 1)[0]
     source_check = [line for line in justfile.splitlines() if line.startswith("source-check:")]
     assert "just hygiene --fetch" in setup
-    assert source_check == ['source-check: format-check lint contract-check (hygiene "--base" "origin/main")']
+    assert source_check == ['source-check: format-check lint contract-check automation-pin-shape (hygiene "--base" "origin/main")']
     assert "hygiene *args:\n" in justfile
     assert not (ROOT / "scripts" / "publication-hygiene.py").exists()
+    # The pin is read by the fail-closed verifier, and verified against its release tag before any fetch.
+    recipe = justfile.split("hygiene *args:\n", 1)[1].split("\n\n", 1)[0]
+    assert "sed " not in recipe
+    assert recipe.index("--verify") < recipe.index("git --git-dir") < recipe.index("exec python3")
+    assert "check_automation_pin.py ${verify[@]+" in recipe
+    assert 'git --git-dir="$work/source" fetch --quiet --depth=1 --no-tags https://github.com/groovemap-music/automation.git "$pin"' in recipe
+
+
+def test_automation_pin_job_is_caller_owned_and_minimal() -> None:
+    """The reusable job cannot vouch for its own pin, so a plain job verifies it with the runner's python3."""
+    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    job = workflow.split("\n  automation-pin:\n", 1)[1].split("\n  parity:\n", 1)[0]
+    assert "\n    name: Automation pin\n" in job
+    assert "\n    runs-on: ubuntu-24.04\n" in job
+    assert "\n    permissions:\n      contents: read\n" in job
+    assert "secrets:" not in job and "secrets." not in job
+    assert "uses: groovemap-music" not in job
+    # The only action is checkout, at the SHA the parity job already uses, without a persisted token.
+    checkout = re.findall(r"uses: (actions/[\w-]+@\S+ # v\S+)", job)
+    assert checkout == re.findall(r"uses: (actions/checkout@\S+ # v\S+)", workflow.split("\n  parity:\n", 1)[1])[:1]
+    assert "persist-credentials: false" in job
+    assert "run: python3 -I -B scripts/check_automation_pin.py --verify" in job
+    # Nothing is routed through the reusable job's command inputs.
+    reusable = workflow.split("\n  automation-pin:\n", 1)[0]
+    assert "automation-pin" not in reusable
+    assert "check_automation_pin" not in reusable
+
+
+def test_codeowners_covers_workflows_and_the_pin_verifier() -> None:
+    owners = (ROOT / ".github" / "CODEOWNERS").read_text().splitlines()
+    for path in ("/.github/workflows/", "/scripts/check_automation_pin.py"):
+        assert any(line.split()[0] == path for line in owners if line.strip() and not line.startswith("#"))
