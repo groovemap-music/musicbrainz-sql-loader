@@ -199,6 +199,7 @@ operator-facing recipe surface is:
 | `just bench-write` | Measure write throughput and storage against disposable PostgreSQL; see [the benchmark guide](docs/write-benchmark.md). |
 | `just secret-scan` | Scan Git history and the working tree with Gitleaks. |
 | `just hygiene --base origin/main` | Run CI's publication-hygiene scan (committed bytecode and local home paths) on the worktree and unpushed commits. `just setup` fetches the script it runs, at the commit `reusable-ci.yml` is pinned to; see [Publication hygiene](docs/release-compliance.md#publication-hygiene). |
+| `just automation-pin` | Check, over the network, that each `groovemap-music/automation` pin is the commit its `# vX.Y.Z` tag names (CI's **Automation pin** job). `just automation-pin-shape` is the offline half and runs in `just check`; see [Automation pins](docs/release-compliance.md#automation-pins). |
 | `just build` | Build the wheel and source distribution. |
 | `just install-check` | Build, then verify the wheel in an isolated environment. |
 | `just license-check` | Verify package metadata and dependency licenses. |
