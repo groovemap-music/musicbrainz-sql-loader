@@ -653,11 +653,13 @@ class TestTheServiceKeepsTheLists:
         monkeypatch.setattr(service, "reopen_lost_lists", reopen)
         monkeypatch.setattr(service, "connection_pool", mock_async_pool)
         monkeypatch.setattr(service, "write_admission", WriteAdmission(4))
-        monkeypatch.setattr(service, "stale_row_purge", MagicMock(mode=ReloadMode.SHADOW))
+        lists = ("relationships", "external_links", "artists", "labels", "release_groups", "releases")
+        monkeypatch.setattr(service, "stale_row_purge", MagicMock(mode=ReloadMode.SHADOW, list_data_types=lists))
 
         assert await service.keep_seen_lists() == ["relationships"]
 
-        reopen.assert_awaited_once_with(mock_async_pool, service.logger)
+        # Every list the purge decides by, the entity lists included when it has them.
+        reopen.assert_awaited_once_with(mock_async_pool, service.logger, lists)
 
     @pytest.mark.asyncio
     async def test_touch_mode_and_a_missing_purge_leave_the_lists_alone(self, monkeypatch: pytest.MonkeyPatch, mock_async_pool: MagicMock) -> None:

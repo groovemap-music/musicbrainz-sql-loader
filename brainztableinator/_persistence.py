@@ -6,7 +6,7 @@ from typing import Any, Protocol
 from psycopg.errors import DataError
 from psycopg.types.json import Jsonb
 
-from brainztableinator._seen_lists import EXTERNAL_LINK_SEEN_APPEND, RELATIONSHIP_SEEN_APPEND, ReloadMode
+from brainztableinator._seen_lists import ENTITY_SEEN_APPENDS, EXTERNAL_LINK_SEEN_APPEND, RELATIONSHIP_SEEN_APPEND, ReloadMode
 
 
 # The relationship conflict target is database-schema's `musicbrainz.relationships_key` unique index:
@@ -74,9 +74,10 @@ EXTERNAL_LINK_SEEN_INSERT = _EXTERNAL_LINK_INSERT + "DO NOTHING"
 
 
 # Each entity write is one statement that skips an unchanged row without writing or locking it.
-# The MusicBrainz entity tables are not purged, so nothing reads their `updated_at` as evidence that
-# a reload saw the row, and rewriting an unchanged row only cost WAL, a dead tuple and, for
-# `musicbrainz.releases`, a pass through the identity ledger's capture trigger. `src` holds the
+# Nothing reads an entity's `updated_at` as evidence that a reload saw the row: the sighting is the
+# MBID appended to the entity's seen list (`mark_entity_seen`), and rewriting an unchanged row only
+# cost WAL, a dead tuple and, for `musicbrainz.releases`, a pass through the identity ledger's
+# capture trigger. `src` holds the
 # record's values once, typed as the table declares them. `updated` rewrites the row only when some
 # column differs from the stored one (`jsonb` compares semantically, so key order does not count as a
 # change), and `inserted` adds the row only when there is none: `ON CONFLICT DO NOTHING` takes no lock
@@ -375,6 +376,8 @@ class MusicBrainzWriter(Protocol):
 
     async def lock_record(self, conn: Any, mbid: str) -> None: ...
 
+    async def mark_entity_seen(self, conn: Any, entity: str, mbid: str) -> None: ...
+
     async def newer_stored_version(self, conn: Any, entity: str, mbid: str, dump_version: str | None) -> str | None: ...
 
     async def upsert_artist(self, conn: Any, values: tuple[Any, ...], source_ref: str, dump_version: str | None = None) -> None: ...
@@ -401,7 +404,13 @@ class MusicBrainzWriter(Protocol):
 class PostgreSQLMusicBrainzWriter:
     """Execute the MusicBrainz schema's entity-specific write statements."""
 
-    def __init__(self, refresh_updated_at: bool = False, reload_mode: ReloadMode = ReloadMode.TOUCH, version_guard: bool = False) -> None:
+    def __init__(
+        self,
+        refresh_updated_at: bool = False,
+        reload_mode: ReloadMode = ReloadMode.TOUCH,
+        version_guard: bool = False,
+        entity_seen_lists: bool = False,
+    ) -> None:
         # `updated_at` on musicbrainz.relationships and musicbrainz.external_links, and the
         # `loader_seen` lists, belong to groovemap-database-schema, which owns every DDL
         # statement against them. This loader issues no DDL, so the clauses that name them are
@@ -412,6 +421,9 @@ class PostgreSQLMusicBrainzWriter:
         # The same holds for `dump_version` on the four entity tables: the ordering guard is on
         # only once `dump_version_columns_present` has seen the column.
         self._version_guard = version_guard
+        # And for the four entity lists (`loader_seen.musicbrainz_<kind>`): appended to only once
+        # `entity_seen_lists_present` has seen them, in a mode that appends.
+        self._entity_seen_lists = entity_seen_lists
 
     @property
     def refresh_updated_at(self) -> bool:
@@ -439,6 +451,28 @@ class PostgreSQLMusicBrainzWriter:
     def set_version_guard(self, enabled: bool) -> None:
         """Enable the ordering guard once the startup probe has found `dump_version` on every entity table."""
         self._version_guard = enabled
+
+    @property
+    def entity_seen_lists(self) -> bool:
+        """Whether every entity message appends its MBID to its entity's seen list."""
+        return self._entity_seen_lists
+
+    def set_entity_seen_lists(self, enabled: bool) -> None:
+        """Enable the entity appends once the startup probe has found the four entity lists."""
+        self._entity_seen_lists = enabled
+
+    async def mark_entity_seen(self, conn: Any, entity: str, mbid: str) -> None:
+        """Append this message's MBID to its entity's seen list, in the message's transaction.
+
+        Called on every path a record that names an entity takes, the write and the refusal of a
+        record older than the stored row alike: each says the entity is still upstream. The append
+        commits or rolls back with the message, so a record that fails leaves no sighting, and its
+        dead letter or retry vetoes the purge. Nothing without the lists.
+        """
+        if not self._entity_seen_lists:
+            return
+        async with conn.cursor() as cursor:
+            await cursor.execute(ENTITY_SEEN_APPENDS[entity], (mbid,))
 
     async def lock_record(self, conn: Any, mbid: str) -> None:
         """Serialize every message for one MBID until this transaction commits or rolls back.
@@ -471,28 +505,34 @@ class PostgreSQLMusicBrainzWriter:
             row = await cursor.fetchone()
         return None if row is None else str(row[0])
 
-    async def _write_entity(self, conn: Any, writes: dict[bool, str], params: tuple[Any, ...], source_ref: str, dump_version: str | None) -> None:
-        """Execute one entity write: `src`'s values (with the version when guarded), the lookup's MBID, the `source_ref`."""
+    async def _write_entity(
+        self, conn: Any, entity: str, writes: dict[bool, str], params: tuple[Any, ...], source_ref: str, dump_version: str | None
+    ) -> None:
+        """Execute one entity write: `src`'s values (with the version when guarded), the lookup's MBID, the `source_ref`.
+
+        Then append the MBID to the entity's seen list, changed or not.
+        """
         if self._version_guard:
             params = (*params, dump_version)
         async with conn.cursor() as cursor:
             await cursor.execute(writes[self._version_guard], (*params, params[0], source_ref))
+        await self.mark_entity_seen(conn, entity, params[0])
 
     async def upsert_artist(self, conn: Any, values: tuple[Any, ...], source_ref: str, dump_version: str | None = None) -> None:
         params = (*values[:13], Jsonb(values[13]), Jsonb(values[14]), Jsonb(values[15]), values[16])
-        await self._write_entity(conn, ARTIST_WRITES, params, source_ref, dump_version)
+        await self._write_entity(conn, "artist", ARTIST_WRITES, params, source_ref, dump_version)
 
     async def upsert_label(self, conn: Any, values: tuple[Any, ...], source_ref: str, dump_version: str | None = None) -> None:
         params = (*values[:10], Jsonb(values[10]), values[11])
-        await self._write_entity(conn, LABEL_WRITES, params, source_ref, dump_version)
+        await self._write_entity(conn, "label", LABEL_WRITES, params, source_ref, dump_version)
 
     async def upsert_release(self, conn: Any, values: tuple[Any, ...], source_ref: str, dump_version: str | None = None) -> None:
         params = (*values[:6], Jsonb(values[6]), Jsonb(values[7]), values[8])
-        await self._write_entity(conn, RELEASE_WRITES, params, source_ref, dump_version)
+        await self._write_entity(conn, "release", RELEASE_WRITES, params, source_ref, dump_version)
 
     async def upsert_release_group(self, conn: Any, values: tuple[Any, ...], source_ref: str, dump_version: str | None = None) -> None:
         params = (*values[:3], Jsonb(values[3]), *values[4:7], Jsonb(values[7]), values[8])
-        await self._write_entity(conn, RELEASE_GROUP_WRITES, params, source_ref, dump_version)
+        await self._write_entity(conn, "release-group", RELEASE_GROUP_WRITES, params, source_ref, dump_version)
 
     async def insert_relationships(self, conn: Any, rows: list[tuple[Any, ...]]) -> None:
         """Write one message's relationships, then append every one of them to the seen list.

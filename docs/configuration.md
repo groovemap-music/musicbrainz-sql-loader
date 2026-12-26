@@ -33,6 +33,7 @@ Credentials have no defaults.
 | `IDLE_LOG_INTERVAL` | `300` | Seconds between idle status logs |
 | `STARTUP_DELAY` | `5` | Seconds to allow dependencies to start |
 | `RELOAD_MODE` | `shadow` | How a reload proves a child row is still upstream: `touch`, `shadow` or `seen` (see below); any other value fails startup |
+| `SEEN_MIN_FRACTION` | `1.0` | In `seen` mode, the share of the producer's `record_counts` for each entity kind that its entity seen list must hold, in distinct MBIDs, before anything is purged; below it the whole purge is vetoed. A number in (0, 1]; anything else fails startup |
 | `SEEN_LIST_CHECK_INTERVAL` | `300` | Seconds between the loader's checks for a seen list whose registry row is gone; see [Reload mode](#reload-mode). Must be a positive number; anything else fails startup. Unused in `touch` mode |
 
 Pool sizes are clamped so `1 <= min <= max`. Each RabbitMQ consumer's prefetch is tied to
@@ -55,14 +56,29 @@ database-schema's [Reload seen lists](https://github.com/groovemap-music/databas
 At startup the loader probes for the `loader_seen` schema, its lists and functions, and
 `musicbrainz.external_link_key`. If any is missing it runs in `touch` mode whatever `RELOAD_MODE`
 says, and logs a warning, so this release can ship before the database-schema release that adds
-them. The entity upserts skip an unchanged row in every mode: the entity tables are not purged.
+them.
+
+The entity upserts skip an unchanged row in every mode, so `updated_at` cannot say an entity is
+still upstream. The entity tables have seen lists of their own, `loader_seen.musicbrainz_artists`,
+`_labels`, `_release_groups` and `_releases`, keyed on the MBID, probed for separately at startup:
+a schema without them keeps the child lists' mode and leaves the entity tables unpurged. With
+them, `shadow` and `seen` append every entity message's MBID, the refusal of a record older than
+the stored row included. Only `seen` purges entities: their rows from
+`loader_seen.musicbrainz_<kind>_stale`, with a `link_removed` event for each Discogs link, and a
+removed release's `graph.issued_on` range. `shadow` logs one `Seen-list shadow for
+musicbrainz.<kind>` line per entity list instead, and `touch` never purges an entity. In `seen`
+mode an entity list holding fewer distinct MBIDs than `SEEN_MIN_FRACTION` of the extraction's
+`record_counts` for its kind vetoes the whole purge, child tables included.
 
 Rollout and rollback:
 
 1. Deploy the database-schema release carrying `loader_seen`. The loader then runs `shadow`.
 2. Let one full MusicBrainz reload settle. Read the two `Seen-list shadow comparison` log lines
    from its purge. The switch needs `intact`, `refreshed_not_seen = 0` and
-   `touch_purge = seen_purge` on both, with every `seen_not_refreshed` row explained.
+   `touch_purge = seen_purge` on both, with every `seen_not_refreshed` row explained. Where the
+   schema carries the entity lists, also read the four `Seen-list shadow for musicbrainz.<kind>`
+   lines: each needs `matches = true` (`intact`, `refreshed_not_seen = 0` and `guard_passes`),
+   and `seen_purge` is how many entities the first `seen` purge removes.
 3. With operator approval, set `RELOAD_MODE=seen`. Never set it without a matching shadow reload.
 4. To roll back, set `RELOAD_MODE=touch`. The first purge after switching back must follow a
    reload that ran with the touch: a reload without it leaves every unchanged row looking stale,
@@ -85,11 +101,9 @@ extraction had begun, so that whole reload could never be intact (the reference 
 2026-11-30 PostgreSQL 19 upgrade). The shadow comparison and the not-intact veto log carry `opened_at`: null means the
 registry row is gone.
 
-To run the seen-list integration tests before the persistence pin carries `loader_seen`, install a
-database-schema checkout that does into the environment and run without syncing:
-`uv pip install --no-deps <database-schema checkout>`, then
-`TEST_DATABASE_URL=... uv run --no-sync pytest tests/integration/test_reload_seen_lists.py`, then
-`uv sync --frozen` to restore the pin. Against the pinned schema those tests skip.
+The pinned database-schema (0.19.0) carries `loader_seen` and the entity lists, so
+`TEST_DATABASE_URL=... uv run pytest tests/integration/test_reload_seen_lists.py tests/integration/test_entity_reconciliation.py`
+runs them against it. Against a schema without the lists those tests skip.
 
 The promoted [catalog-event contract](../contracts/catalog-events/v1/contract.json) is the
 authority for entity vocabulary, exchange names, queue templates, and producer provenance.

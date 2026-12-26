@@ -9,8 +9,9 @@ wrote its child rows. Each message now takes a transaction-scoped advisory lock 
 first, so the second waits for the first and reads what it committed.
 
 These tests need transactions that genuinely overlap, so unlike most integration tests they
-commit on several connections and delete what they wrote. The pinned schema does not declare
-`musicbrainz.*.dump_version` yet; the guarded tests add it for their duration and drop it again.
+commit on several connections and delete what they wrote. The pinned schema declares
+`musicbrainz.*.dump_version`; against an older one the guarded tests add it for their duration and
+drop it again.
 """
 
 from __future__ import annotations

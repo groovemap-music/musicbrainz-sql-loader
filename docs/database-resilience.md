@@ -96,8 +96,9 @@ purge it.** A replayed record older than the stored row would overwrite it with 
 bring back relationships and links the newer dump dropped, and write a `link_changed` event into
 `public.identity_link_events` for a change that never happened. The row heals at the next dump;
 the ledger event never does. The guard is off while the startup log carries `Out-of-order guard
-disabled`, which it does until `groovemap-database-schema` declares `dump_version` on the four
-`musicbrainz` entity tables and this loader's pin carries it. With the guard on, a record older
+disabled`, which it does until the database runs `groovemap-database-schema` 0.19.0 or later (the
+release that declares `dump_version` on the four `musicbrainz` entity tables, and the one this
+loader pins). With the guard on, a record older
 than the stored row is acknowledged without writing anything (`Skipped a record older than the
 stored row`), so a late replay is harmless. See
 [MusicBrainz sync](musicbrainz-sync.md#out-of-order-records).
@@ -113,9 +114,13 @@ rule covers this loader, this error line is the alert, and nothing pages.
 In `RELOAD_MODE=seen`, a seen list that is not intact for the extraction is a veto too. PostgreSQL
 crash recovery empties the unlogged lists together with their registry, and a list restarted after the
 extraction began misses its first keys, so neither can say what the extraction saw. The purge is
-skipped and the list's name (`loader_seen.musicbrainz_relationships` or
-`loader_seen.musicbrainz_external_links`) is added to `purge_vetoed`, so the consecutive-veto alert
-counts it. The lists are restarted, and the next extraction purges normally. Nothing needs replaying.
+skipped and the list's name (`loader_seen.musicbrainz_relationships`,
+`loader_seen.musicbrainz_external_links`, or an entity list such as `loader_seen.musicbrainz_artists`)
+is added to `purge_vetoed`, so the consecutive-veto alert counts it. The same holds for an entity list
+holding fewer distinct MBIDs than `SEEN_MIN_FRACTION` of the extraction's `record_counts` for its kind:
+the loader did not see that extraction whole (a resumed extraction, a queue emptied part-way, or a
+database clock behind the extractor's), so no entity or child row is purged. The lists are restarted,
+and the next extraction purges normally. Nothing needs replaying.
 
 This loader needs the `purge_vetoed` column. Ship the `database-schema` release carrying it first. In
 the wrong order nothing is lost: the delete-reconciliation stays off and loading continues.

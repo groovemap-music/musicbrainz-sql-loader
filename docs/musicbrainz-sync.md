@@ -29,7 +29,8 @@ flowchart TD
 4. After all four files finish, the producer publishes `extraction_complete` to all four
    exchanges. Each delivered marker reasserts completion for its receiving stream and also
    starts or replaces its cancellation timer. Once all four streams have delivered it for
-   the same extraction, the loader runs the guarded child-row delete-reconciliation
+   the same extraction, the loader runs the guarded delete-reconciliation of the child rows and,
+   in `seen` mode, of the entities the extraction no longer carries,
    described in [File and extraction completion](file-completion-tracking.md#extraction_complete).
 5. When all four streams are marked complete and all four consumers have canceled, the
    loader closes its broker connection. The periodic queue checker later reconnects and

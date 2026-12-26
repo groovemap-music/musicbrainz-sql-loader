@@ -61,6 +61,16 @@ shutdown cancels subscriptions before closing the connection; a delivery that re
 shutdown guard is left unsettled so RabbitMQ can redeliver it once after restart. Completion
 state is intentionally in memory, while records and queues remain durable.
 
+**Entities deleted or merged upstream.** MusicBrainz removes and merges artists, labels, release
+groups and releases every month. The loader removes them, with a `link_removed` identity event
+for each Discogs link they held and, for a release, its `graph.issued_on` edges, only in
+`RELOAD_MODE=seen` against database-schema 0.19.0 or later, which carries the entity seen lists
+(`loader_seen.musicbrainz_<kind>`). Until then, which includes the default `shadow` mode, such
+an entity stays in PostgreSQL with its Discogs link, and readers see it as live. The purge is
+skipped whenever the extraction was not seen whole. See
+[completion tracking](docs/file-completion-tracking.md#extraction_complete) and
+[Reload mode](docs/configuration.md#reload-mode).
+
 See [Import and restart behavior](docs/musicbrainz-sync.md),
 [consumer draining](docs/consumer-cancellation.md), and
 [completion tracking](docs/file-completion-tracking.md) for operational detail.
