@@ -72,6 +72,50 @@ for example an index row larger than the btree maximum): the record itself is th
 retrying would requeue the same message indefinitely and stall its consumer. The shared
 `is_permanent_operational_error` in `groovemap-runtime` defines that allow-list.
 
+## Missing schema
+
+A database without the tables the loader writes (a wrong `POSTGRES_DATABASE`, or the schema step
+not yet run) is not a bad record, and it must not turn the dump into dead letters.
+
+- **At startup** the loader checks the entity tables, `musicbrainz.relationships`,
+  `musicbrainz.external_links`, `public.provider_aliases`, `public.identity_link_events` and every
+  entity column its writes name. A gap is retried like any probe, then the loader exits 1 with the
+  missing names and `uv run python scripts/apply-schema.py` in the log, before any consumer starts.
+- **At run time** an `UndefinedTable`, `UndefinedColumn`, `UndefinedFunction` or `InvalidSchemaName`
+  error makes the loader ask the database. If the schema really lacks something, every consumer is
+  cancelled (confirmed), each delivery already out goes back to its queue once, and nothing is
+  consumed. A re-probe with backoff (2 s doubling to 60 s) resumes consumption once the schema is
+  whole. `/health` answers `unhealthy` (HTTP 503) with `schema_missing` naming each
+  `schema.table[.column]`, until then.
+- **A long hold cannot dead-letter anything.** No delivery stays unacked, so RabbitMQ's
+  `consumer_timeout` (30 minutes by default) never closes the channel, and no redelivery spends
+  the quorum queue's `x-delivery-limit`. The messages wait in their queues, with no consumer, for
+  as long as the schema is missing. The hold is exempt from `MAX_REQUEUES`.
+- **A record that fails alone stays isolated.** The probe runs after the error, and the schema may
+  have come back in between, so a record is retried once before it is judged: only a record that
+  fails twice with such an error, each time against a schema just seen whole, is its own fault and
+  is dead-lettered as before.
+- **What counts as the schema.** Every table and column a record's write names: the four entity
+  tables (and `updated_at`), `musicbrainz.relationships`, `musicbrainz.external_links`,
+  `public.provider_aliases`, `public.catalog_items`, `public.identity_link_events`,
+  `graph.media_family`, `graph.medium`, `graph.issued_on`, and the function
+  `musicbrainz.relationship_key`. Optional by design, and a record still loads without them:
+  `dump_version`, `updated_at` on the relationship and link tables, `purge_vetoed`, the
+  `loader_seen` lists, the derived-refresh relations and the extraction latch. The list is
+  `REQUIRED_COLUMNS` in `_persistence.py`; a unit test fails when a statement names something it
+  lacks, and an integration test drops each column of the real schema in turn.
+- **The way back.** If a cancel fails, the loader closes the connection (which returns everything
+  unacked) and the hold ends through `_recover_consumers`, which reconnects. If the channel dies
+  during the hold, resubscribing on it fails and the same recovery runs. Nothing subscribes while
+  the schema is missing: `_recover_consumers` and the periodic checker refuse to during a hold.
+- **Shutdown during a hold** stops the watcher at once and leaves every message in its queue.
+
+## Ordering-guard probe
+
+The startup probe for the `dump_version` columns is retried (four attempts, five seconds apart).
+If it still errors, the loader exits 1 instead of consuming with the guard in an unknown state.
+A schema that truly lacks the column still answers "off" and loads as documented.
+
 ## Purge vetoes
 
 When the fourth signal latches, the delete-reconciliation is vetoed if any entity's `.dlq` holds a

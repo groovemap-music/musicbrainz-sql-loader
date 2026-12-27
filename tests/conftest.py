@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock, create_autospec
+from unittest.mock import AsyncMock, MagicMock, create_autospec
 from uuid import NAMESPACE_URL, uuid5
 
 import pytest
@@ -136,9 +136,15 @@ def stubbed_identity_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def reset_cancellation_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+def reset_cancellation_failure(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     """Keep cancellation health/recovery state local to each unit test."""
     import brainztableinator.brainztableinator as service
+
+    monkeypatch.setattr(service, "schema_missing", None)
+    if request.node.get_closest_marker("integration") is None:
+        # The default suite has no database: the schema is whole unless a test says otherwise.
+        monkeypatch.setattr(service, "schema_problems", AsyncMock(return_value=[]))
+        monkeypatch.setattr(service, "dump_version_columns_present", AsyncMock(return_value=False))
 
     monkeypatch.setattr(service, "consumer_cancellation_failed", False)
     monkeypatch.setattr(service, "consumer_cancel_tasks", {})
