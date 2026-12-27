@@ -329,6 +329,79 @@ RECORD_LOCK = "SELECT pg_advisory_xact_lock(hashtextextended('mb:' || %s::uuid::
 
 _COLUMN_TYPE = "SELECT data_type FROM information_schema.columns WHERE table_schema = %s AND table_name = %s AND column_name = %s"
 
+# Every table, and the columns of it, that a record's write names: the entity tables above (and the
+# `updated_at` every entity UPDATE sets), the relationship and link tables, the identity ledger and
+# alias tables the record processor writes through `common.identity`, and the shared graph relations.
+# A database without them is the wrong database or a schema step not yet run, never a bad record.
+#
+# Optional by design, and so absent from this list: the columns and relations whose probes leave the
+# writes in an older spelling (`dump_version`, `updated_at` on the relationship and link tables, the
+# `purge_vetoed` column, the `loader_seen` lists, the derived-refresh relations and the
+# reconciliation latch). A record still loads without them.
+# `tests/test_required_schema.py` fails when a write statement names a table or column this lacks,
+# and `tests/integration/test_required_schema_postgres.py` drops each column of a real schema in turn.
+REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
+    **{entity.table: (*(name for name, _type in entity.columns), "updated_at") for entity in ENTITY_TABLES.values()},
+    "musicbrainz.relationships": (
+        "source_mbid",
+        "source_entity_type",
+        "target_mbid",
+        "target_entity_type",
+        "relationship_type",
+        "attributes",
+        "begin_date",
+        "end_date",
+        "ended",
+    ),
+    "musicbrainz.external_links": ("mbid", "entity_type", "url", "service_name"),
+    "public.provider_aliases": ("provider", "entity_kind", "external_id", "native_id", "source", "confidence", "valid_to"),
+    "public.catalog_items": ("id", "kind"),
+    "public.identity_link_events": (
+        "provider",
+        "entity_kind",
+        "external_id",
+        "event",
+        "discogs_id_before",
+        "discogs_id_after",
+        "event_at",
+        "dated_from",
+        "source_ref",
+    ),
+    "graph.media_family": ("name",),
+    "graph.medium": ("medium_id", "family", "label"),
+    "graph.issued_on": ("release_id", "medium_id", "source", "qty"),
+}
+REQUIRED_TABLES: tuple[str, ...] = tuple(REQUIRED_COLUMNS)
+# The functions the relationship upserts' conflict target calls.
+REQUIRED_FUNCTIONS: tuple[str, ...] = ("musicbrainz.relationship_key",)
+
+_ALL_COLUMNS = "SELECT column_name FROM information_schema.columns WHERE table_schema = %s AND table_name = %s"
+_FUNCTION_EXISTS = "SELECT to_regproc(%s) IS NOT NULL"
+
+
+async def schema_problems(connection_pool: Any) -> list[str]:
+    """Return what the connected database lacks of what this loader writes, named as `schema.table[.column]`.
+
+    Empty means every table, column and function in `REQUIRED_COLUMNS` and `REQUIRED_FUNCTIONS` is
+    there. A missing table is named alone, not once per column.
+    """
+    problems: list[str] = []
+    async with connection_pool.connection() as conn, conn.cursor() as cursor:
+        for qualified, columns in REQUIRED_COLUMNS.items():
+            schema, table = qualified.split(".", 1)
+            await cursor.execute(_ALL_COLUMNS, (schema, table))
+            present = {row[0] for row in await cursor.fetchall()}
+            if not present:
+                problems.append(qualified)
+                continue
+            problems.extend(f"{qualified}.{name}" for name in columns if name not in present)
+        for function in REQUIRED_FUNCTIONS:
+            await cursor.execute(_FUNCTION_EXISTS, (function,))
+            row = await cursor.fetchone()
+            if not row or not row[0]:
+                problems.append(f"{function}()")
+    return problems
+
 
 async def dump_version_columns_present(connection_pool: Any, logger: Any) -> bool:
     """Report whether every MusicBrainz entity table carries the `dump_version` the ordering guard keys on.

@@ -25,6 +25,7 @@ from common.identifiers import IdentifierValidationError
 from groovemap_schema.postgres import create_postgres_schema
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
+from psycopg.errors import UndefinedColumn
 
 import brainztableinator.brainztableinator as service
 from brainztableinator._reconciliation import StaleChildRowPurge
@@ -555,3 +556,151 @@ async def test_the_grace_timer_cannot_strand_a_signal_in_backoff(stack: Stack) -
             await until(armed, 10)
         except TimeoutError:
             pytest.fail("landing the signal did not re-arm the grace timer")
+
+
+async def _rename_artists(dsn: str, old: str, new: str) -> None:
+    async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as admin:
+        await admin.execute(sql.SQL("ALTER TABLE musicbrainz.{} RENAME TO {}").format(sql.Identifier(old), sql.Identifier(new)))
+
+
+async def test_a_missing_table_holds_every_record_and_loses_none(stack: Stack) -> None:
+    """F2: more deliveries than the broker's limit meet a missing table; none dead-letters, all are written.
+
+    The queue's `x-delivery-limit` is 20 and 30 records are published while `musicbrainz.artists` is
+    gone. Requeued, they would be dead-lettered by the broker. Held unacked behind the schema
+    re-probe, they wait, `/health` names the table, and once it returns every record is written once.
+    """
+    ids = [str(uuid.uuid4()) for _ in range(30)]
+    with (
+        patch.object(service, "SCHEMA_REPROBE_START", 0.2),
+        patch.object(service, "SCHEMA_REPROBE_CAP", 0.5),
+        patch.object(service, "schema_missing", None),
+        patch.object(service, "queues", {"artists": stack.queue}),
+        patch.object(service, "consumer_tags", {"artists": stack.tag}),
+        patch.object(service, "_schema_paused_types", []),
+    ):
+        await _rename_artists(stack.dsn, "artists", "artists_gone")
+        try:
+            assert "musicbrainz.artists" in await service.schema_problems(service.connection_pool)
+            for mbid in ids:
+                await stack.publish({"id": mbid, "name": f"Held {mbid[:6]}"})
+
+            async def held() -> bool:
+                return service.schema_missing is not None
+
+            await until(held, 20)
+            await asyncio.sleep(3)
+            # Paused: no consumer, every message back in the queue, and no redelivery churn while held.
+            await stack.queue.declare()
+            assert stack.queue.declaration_result.consumer_count == 0
+            assert stack.queue.declaration_result.message_count == 30
+            settled = len(stack.deliveries)
+            await asyncio.sleep(4)
+            assert len(stack.deliveries) == settled
+            health = service.get_health_data()
+            assert health["status"] == "unhealthy"
+            assert "musicbrainz.artists" in (health["schema_missing"] or [])
+            assert "musicbrainz.artists" in health["current_task"]
+            assert await _DEAD_LETTERS_WAITING("artists") == 0
+        finally:
+            await _rename_artists(stack.dsn, "artists_gone", "artists")
+
+        async def all_written() -> bool:
+            async with await psycopg.AsyncConnection.connect(stack.dsn) as connection:
+                cursor = await connection.execute("SELECT count(*) FROM musicbrainz.artists WHERE mbid = ANY(%s::uuid[])", (ids,))
+                row = await cursor.fetchone()
+            return row == (30,)
+
+        await until(all_written, 60)
+        assert await _DEAD_LETTERS_WAITING("artists") == 0
+        assert service.schema_missing is None
+        # (Other streams have no consumer in this fixture, so the overall status is not asserted.)
+        assert service.get_health_data()["schema_missing"] is None
+        assert "artists" in service.consumer_tags
+        await stack.queue.declare()
+        assert stack.queue.declaration_result.message_count == 0
+
+
+async def test_a_column_error_from_one_record_isolates_only_that_record(stack: Stack) -> None:
+    """The schema is whole, so an UndefinedColumn raised for one record is that record's own: it alone is dead-lettered."""
+
+    async def boom(_connection: Any, _data: dict[str, Any]) -> None:
+        raise UndefinedColumn('column "x" does not exist')
+
+    good = str(uuid.uuid4())
+    with patch.dict(service.PROCESSORS, {"artists": boom}):
+        await stack.publish({"id": str(uuid.uuid4()), "name": "one bad"})
+        assert await stack.dead_letter_reason() == "rejected"
+    assert service.schema_missing is None
+    await stack.publish({"id": good, "name": "Good"})
+
+    async def written() -> bool:
+        async with await psycopg.AsyncConnection.connect(stack.dsn) as connection:
+            cursor = await connection.execute("SELECT name FROM musicbrainz.artists WHERE mbid = %s", (good,))
+            return await cursor.fetchone() == ("Good",)
+
+    await until(written, 10)
+
+
+async def test_a_channel_lost_during_the_hold_still_resumes_after_the_schema_returns(stack: Stack) -> None:
+    """The way back from a hold: the channel the consumers were cancelled on dies, then the schema returns.
+
+    Resubscribing on the dead channel's queue objects fails, so the watcher hands over to
+    `_recover_consumers` (a stand-in here that subscribes on a fresh channel, as the real one
+    reconnects). Every record is then written once and nothing is dead-lettered.
+    """
+    ids = [str(uuid.uuid4()) for _ in range(30)]
+    connection = service.active_connection
+    assert connection is not None
+    await stack.queue.cancel(stack.tag)
+    doomed = await connection.channel()
+    await doomed.set_qos(prefetch_count=4)
+    doomed_queue = await doomed.get_queue(stack.queue.name, ensure=True)
+    doomed_tag = await doomed_queue.consume(service.make_data_handler("artists"))
+    recovered: list[str] = []
+
+    async def recover(*, from_schema_watch: bool = False) -> None:
+        assert from_schema_watch
+        fresh = await connection.channel()
+        await fresh.set_qos(prefetch_count=4)
+        queue = await fresh.get_queue(stack.queue.name, ensure=True)
+        recovered.append(await queue.consume(service.make_data_handler("artists")))
+
+    with (
+        patch.object(service, "SCHEMA_REPROBE_START", 0.2),
+        patch.object(service, "SCHEMA_REPROBE_CAP", 0.5),
+        patch.object(service, "schema_missing", None),
+        patch.object(service, "queues", {"artists": doomed_queue}),
+        patch.object(service, "consumer_tags", {"artists": doomed_tag}),
+        patch.object(service, "_schema_paused_types", []),
+        patch.object(service, "_recover_consumers", recover),
+    ):
+        await _rename_artists(stack.dsn, "artists", "artists_gone")
+        try:
+            for mbid in ids:
+                await stack.publish({"id": mbid, "name": f"Lost {mbid[:6]}"})
+
+            async def paused() -> bool:
+                await stack.queue.declare()
+                return service.schema_missing is not None and stack.queue.declaration_result.consumer_count == 0 and service._schema_paused.is_set()
+
+            await until(paused, 30)
+            await doomed.close()
+            await asyncio.sleep(1)
+            assert not recovered, "consumption resumed while the schema was still missing"
+            assert await _DEAD_LETTERS_WAITING("artists") == 0
+        finally:
+            await _rename_artists(stack.dsn, "artists_gone", "artists")
+
+        async def all_written() -> bool:
+            async with await psycopg.AsyncConnection.connect(stack.dsn) as pg:
+                cursor = await pg.execute("SELECT count(*) FROM musicbrainz.artists WHERE mbid = ANY(%s::uuid[])", (ids,))
+                row = await cursor.fetchone()
+            return row == (30,)
+
+        await until(all_written, 60)
+        assert len(recovered) == 1
+        assert service.schema_missing is None
+        assert await _DEAD_LETTERS_WAITING("artists") == 0
+        await stack.queue.declare()
+        assert stack.queue.declaration_result.message_count == 0

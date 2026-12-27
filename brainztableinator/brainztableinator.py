@@ -8,7 +8,7 @@ import sys
 import time
 import uuid
 from asyncio import run
-from collections.abc import Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -45,10 +45,10 @@ from common.runtime_metrics import SECONDS_DURATION_BUCKETS
 from meteorjson import loads
 from opentelemetry.trace import SpanKind, Status, StatusCode
 from psycopg import IsolationLevel
-from psycopg.errors import InterfaceError, OperationalError
+from psycopg.errors import InterfaceError, InvalidSchemaName, OperationalError, UndefinedColumn, UndefinedFunction, UndefinedTable
 
 from brainztableinator._derived_refresh import close_superseded_latches, derived_refresh_available, refresh_derived_relations
-from brainztableinator._persistence import PostgreSQLMusicBrainzWriter, dump_version_columns_present
+from brainztableinator._persistence import PostgreSQLMusicBrainzWriter, dump_version_columns_present, schema_problems
 from brainztableinator._purge_veto import (
     consecutive_vetoes,
     extraction_key,
@@ -427,6 +427,157 @@ def _broker_handouts(message: AbstractIncomingMessage) -> int:
     return max((count for count in counts if isinstance(count, int)), default=0)
 
 
+# SQLSTATE 42P01, 42703, 42883 and 3F000: what the database says when a table, column, function or
+# schema is not there. Whether it is the schema or the record is settled by probing; see `SchemaMissing`.
+SCHEMA_MISSING_ERRORS = (UndefinedTable, UndefinedColumn, UndefinedFunction, InvalidSchemaName)
+SCHEMA_HINT = "run `uv run python scripts/apply-schema.py` (README, 'Run it locally', step 2) against POSTGRES_DATABASE"
+# Attempts, and seconds between them, for a startup probe before the loader gives up.
+PROBE_ATTEMPTS = 4
+PROBE_DELAY = 5.0
+# Seconds between re-probes of a schema that was found missing while running, doubling to the cap.
+SCHEMA_REPROBE_START = 2.0
+SCHEMA_REPROBE_CAP = 60.0
+
+
+class SchemaMissing(Exception):
+    """The database lacks tables or columns this loader writes, confirmed by probing it."""
+
+    def __init__(self, missing: list[str]) -> None:
+        super().__init__(f"database schema lacks {', '.join(missing)}")
+        self.missing = missing
+
+
+# What the last probe found missing while running, or None when the schema is whole. While it is
+# set, the consumers are cancelled (see `_watch_schema`) and `get_health_data` reports it.
+schema_missing: list[str] | None = None
+# Set once the consumers are cancelled, the point from which a delivery may go back to the queue.
+_schema_paused = asyncio.Event()
+_schema_watch: asyncio.Task[None] | None = None
+# The streams cancelled for the hold, resubscribed when the schema is back.
+_schema_paused_types: list[str] = []
+# Set when the hold had to close the broker connection: only `_recover_consumers` brings it back.
+_schema_recover = False
+
+
+def _stopping() -> bool:
+    """Whether shutdown was requested; a function so a checker does not narrow the flag across awaits."""
+    return shutdown_requested
+
+
+async def _wait_for_schema() -> None:
+    """Hold a delivery until the consumers are cancelled, so its requeue is not redelivered at once."""
+    # Polled, not awaited: an Event that is awaited binds to the loop that first waits on it.
+    while not _schema_paused.is_set() and not _stopping():
+        await asyncio.sleep(0.1)
+
+
+async def _pause_consumers() -> None:
+    """Cancel every consumer, confirmed, so held messages wait in the queue instead of unacked.
+
+    Unacked past RabbitMQ's `consumer_timeout` (30 minutes by default) a delivery makes the broker
+    close the channel, and each such close can spend the queue's `x-delivery-limit` (20) and
+    dead-letter. Messages left in the queue with no consumer age without any of that, for as long
+    as the schema stays missing. Deliveries already out are given back once, by the requeue that
+    follows `_wait_for_schema`.
+    """
+    global _schema_recover
+    for data_type, consumer_tag in list(consumer_tags.items()):
+        queue = queues.get(data_type)
+        if queue is None:
+            continue
+        try:
+            await asyncio.wait_for(queue.cancel(consumer_tag, nowait=False, timeout=CONSUMER_CANCEL_TIMEOUT), timeout=CONSUMER_CANCEL_TIMEOUT)
+        except Exception as e:
+            # A consumer that may still be live would have its requeues spend the delivery limit, and a
+            # dead channel cannot cancel at all. Closing the connection ends every subscription and
+            # returns what is unacked; the way back is `_recover_consumers`, not these queue objects.
+            logger.warning(
+                "⚠️ Could not cancel a consumer for the schema hold, closing the connection", data_type=data_type, error_type=type(e).__name__
+            )
+            _schema_recover = True
+            _schema_paused_types.clear()
+            await close_rabbitmq_connection()
+            break
+        if consumer_tags.get(data_type) == consumer_tag:
+            del consumer_tags[data_type]
+            _record_consumer_delta(-1)
+        _schema_paused_types.append(data_type)
+    logger.critical(
+        "🚨 Consumption paused until the database schema is applied", paused=list(_schema_paused_types), missing=schema_missing, hint=SCHEMA_HINT
+    )
+
+
+async def _resume_consumers() -> bool:
+    """Subscribe again every stream paused for the hold; False when one could not be."""
+    for data_type in list(_schema_paused_types):
+        queue = queues.get(data_type)
+        if queue is None:
+            _schema_paused_types.remove(data_type)
+            continue
+        try:
+            consumer_tag = await queue.consume(make_data_handler(data_type))
+        except Exception as e:
+            logger.warning("⚠️ Could not resubscribe a consumer after the schema hold", data_type=data_type, error_type=type(e).__name__)
+            return False
+        _register_consumer(data_type, consumer_tag, recovered=True)
+        _schema_paused_types.remove(data_type)
+    return True
+
+
+async def _watch_schema() -> None:
+    """Pause consumption, re-probe with backoff until the schema is whole, then resume."""
+    global schema_missing, _schema_recover
+    try:
+        await _pause_consumers()
+        _schema_paused.set()
+        delay = SCHEMA_REPROBE_START
+        while not shutdown_requested:
+            waited = 0.0
+            while waited < delay and not shutdown_requested:
+                await asyncio.sleep(min(0.25, delay))
+                waited += 0.25
+            delay = min(delay * 2, SCHEMA_REPROBE_CAP)
+            try:
+                problems = await schema_problems(connection_pool)
+            except Exception as e:
+                logger.warning("⚠️ Could not re-probe the database schema", error_type=type(e).__name__)
+                continue
+            if problems:
+                schema_missing = problems
+                continue
+            if _stopping():
+                continue
+            # Resubscribe on the queues the hold cancelled; if the connection was closed, or the channel
+            # died during the hold so those queue objects cannot subscribe, reconnect the way a stuck
+            # consumer does. `schema_missing` stays set until here so nothing else subscribes first.
+            if _schema_recover or not await _resume_consumers():
+                await _recover_consumers(from_schema_watch=True)
+            _schema_recover = False
+            schema_missing = None
+            logger.info("✅ The database schema is whole again, consumption resumed")
+            return
+    finally:
+        _schema_paused.set()
+
+
+async def _confirm_schema_missing(error: BaseException) -> None:
+    """Turn a missing-relation error into `SchemaMissing` when the schema really lacks it.
+
+    The same SQLSTATEs can come from one record's own data, which must still be isolated alone, so
+    the database is asked. A probe that fails is an outage, and its error is what the delivery
+    reports.
+    """
+    global schema_missing, _schema_watch
+    problems = await schema_problems(connection_pool)
+    if not problems:
+        return
+    schema_missing = problems
+    if _schema_watch is None or _schema_watch.done():
+        _schema_paused.clear()
+        _schema_watch = asyncio.create_task(_watch_schema())
+    raise SchemaMissing(problems) from error
+
+
 class _MusicBrainzFailureClassifier:
     """Classify persistence failures, and end a retry once its requeue budget is spent.
 
@@ -454,7 +605,7 @@ class _MusicBrainzFailureClassifier:
 
     def __call__(self, error: BaseException) -> FailureKind:
         kind = self._classify(error)
-        if kind is FailureKind.TRANSIENT and self._handouts >= MAX_REQUEUES:
+        if kind is FailureKind.TRANSIENT and self._handouts >= MAX_REQUEUES and not isinstance(error, SchemaMissing):
             logger.critical(
                 "🚨 Requeue budget spent, dead-lettering a message that kept failing",
                 data_type=self._data_type,
@@ -491,6 +642,20 @@ class _MusicBrainzFailureClassifier:
                 error=str(error),
             )
             return FailureKind.DETERMINISTIC
+        if isinstance(error, SchemaMissing):
+            # The database lacks a table or column this loader writes: a wrong POSTGRES_DATABASE, or
+            # the schema step not yet run. That is no verdict on this record, and dead-lettering it
+            # would send the whole dump there at full speed. Consumption pauses and the delivery goes
+            # back to its queue once (see `wait_before_requeue`, `_pause_consumers`); a re-probe
+            # resumes it. Never spent from the requeue budget: the operator applies the schema and
+            # the stream resumes with nothing lost.
+            logger.critical(
+                "🚨 The database schema lacks something this loader writes, pausing consumption; apply the schema",
+                data_type=self._data_type,
+                missing=error.missing,
+                hint=SCHEMA_HINT,
+            )
+            return FailureKind.TRANSIENT
         if isinstance(error, (InterfaceError, OperationalError, DatabaseUnavailableError)):
             logger.warning("⚠️ Database connection issue, will retry", error=str(error))
             return FailureKind.TRANSIENT
@@ -507,8 +672,17 @@ class _MusicBrainzFailureClassifier:
         return FailureKind.DETERMINISTIC
 
     async def wait_before_requeue(self) -> None:
-        """Wait on every call: an unpaced nack comes straight back, hundreds of times a second."""
-        await outage_backoff.wait()
+        """Wait on every call: an unpaced nack comes straight back, hundreds of times a second.
+
+        While the schema is missing, the delivery waits until the consumers are cancelled, then goes
+        back once: a requeue to a live consumer would come straight back and spend the broker's
+        delivery limit, which dead-letters.
+        """
+        if schema_missing is not None:
+            await _wait_for_schema()
+        if self._data_type in consumer_tags or schema_missing is None:
+            # Still subscribed (the cancel failed), or not a schema hold at all: pace the requeue.
+            await outage_backoff.wait()
 
 
 config: MusicBrainzSQLLoaderConfig | None = None
@@ -640,6 +814,9 @@ def _consumer_alarm_types(current_time: float | None = None) -> list[str]:
     completed is also actionable. The check waits for the startup grace period so
     registration can complete before health and recovery classify a stream as stuck.
     """
+    if schema_missing is not None:
+        # Cancelled on purpose while the schema is missing; resubscribing would only fail again.
+        return []
     now = time.time() if current_time is None else current_time
     traffic_seen = any(count > 0 for count in message_counts.values())
     grace_expired = consumer_watch_started_at > 0 and (now - consumer_watch_started_at) >= STARTUP_IDLE_TIMEOUT
@@ -679,6 +856,8 @@ def get_health_data() -> dict[str, Any]:
 
     if is_stuck:
         active_task = "STUCK - consumers died, awaiting recovery"
+    if schema_missing is not None:
+        active_task = f"Holding deliveries - database schema lacks {', '.join(schema_missing[:5])}"
 
     if connection_pool is None:
         if len(consumer_tags) == 0 and all(c == 0 for c in message_counts.values()):
@@ -686,7 +865,7 @@ def get_health_data() -> dict[str, Any]:
             active_task = "Initializing PostgreSQL connection"
         else:
             status = "unhealthy"
-    elif is_stuck or consumer_cancellation_failed:
+    elif is_stuck or consumer_cancellation_failed or schema_missing is not None:
         status = "unhealthy"
     else:
         status = "healthy"
@@ -702,6 +881,7 @@ def get_health_data() -> dict[str, Any]:
         "active_consumers": list(consumer_tags.keys()),
         "consumer_alarm_types": alarm_types,
         "retrying_messages": retrying_messages,
+        "schema_missing": schema_missing,
         "last_error_type": last_retry_error_type,
         "completed_files": list(completed_files),
         "timestamp": datetime.now(UTC).isoformat(),
@@ -956,9 +1136,17 @@ async def periodic_queue_checker() -> None:
             logger.error("❌ Error in periodic queue checker", error=str(e))
 
 
-async def _recover_consumers() -> None:
-    """Recover consumers by reconnecting to RabbitMQ and restarting consumption."""
+async def _recover_consumers(*, from_schema_watch: bool = False) -> None:
+    """Recover consumers by reconnecting to RabbitMQ and restarting consumption.
+
+    Never subscribes during a schema hold, whoever asks: only the hold's own watcher, once the
+    schema is whole again, may.
+    """
     global active_connection, active_channel, queues, idle_mode, consumer_watch_started_at
+
+    if schema_missing is not None and not from_schema_watch:
+        logger.info("⏸️ Not recovering consumers while the database schema is missing")
+        return
 
     if active_connection is not None or active_channel is not None or consumer_cancellation_failed:
         logger.warning(
@@ -1489,6 +1677,22 @@ async def _handle_data_message(
     return DeliveryResult(Settlement.ACK, "processed")
 
 
+async def _handle_data_message_checked(message: AbstractIncomingMessage, data_type: str, classifier: _MusicBrainzFailureClassifier) -> DeliveryResult:
+    """Handle a delivery, telling a database missing its schema from a record that fails alone."""
+    try:
+        return await _handle_data_message(message, data_type, classifier)
+    except SCHEMA_MISSING_ERRORS as first:
+        # The probe runs after the error, and the schema may have come back in between (someone is
+        # applying it while deliveries are in flight). A record is only judged by its own fault when
+        # it fails again against a schema just seen whole.
+        await _confirm_schema_missing(first)
+    try:
+        return await _handle_data_message(message, data_type, classifier)
+    except SCHEMA_MISSING_ERRORS as second:
+        await _confirm_schema_missing(second)
+        raise
+
+
 async def on_data_message(message: AbstractIncomingMessage, data_type: str) -> DeliveryResult:
     """Process and settle one delivery through the shared settlement authority."""
     if shutdown_requested:
@@ -1507,7 +1711,7 @@ async def on_data_message(message: AbstractIncomingMessage, data_type: str) -> D
     classifier.message_key = str(getattr(message, "message_id", None) or classifier.message_key)
     result = await run_delivery(
         message,
-        lambda: _handle_data_message(message, data_type, classifier),
+        lambda: _handle_data_message_checked(message, data_type, classifier),
         classifier=classifier,
         observer=_delivery_observer,
         destination=destination,
@@ -1628,6 +1832,20 @@ async def progress_reporter() -> None:
 
 class StartupError(Exception):
     """Startup gave up; the cli boundary turns this into exit status 1."""
+
+
+async def _probe_with_retries[T](name: str, probe: Callable[[], Awaitable[T]]) -> T:
+    """Run a startup probe, retrying an error a few times; the last error propagates."""
+    attempt = 1
+    while True:
+        try:
+            return await probe()
+        except Exception as e:
+            if attempt >= PROBE_ATTEMPTS:
+                raise
+            logger.warning(f"⚠️ Startup {name} failed, retrying", attempt=attempt, error=str(e), wait_seconds=PROBE_DELAY)
+            attempt += 1
+            await asyncio.sleep(PROBE_DELAY)
 
 
 async def _close_pool_and_health(health_server: HealthServer) -> None:
@@ -1760,6 +1978,23 @@ async def main() -> None:
         await _close_pool_and_health(health_server)
         raise StartupError("connection pool initialization failed") from e
 
+    # A database without the tables this loader writes would dead-letter every record. Stop here
+    # and say which step is missing, before any consumer is attached.
+    try:
+        missing_tables = await _probe_with_retries("schema check", lambda: schema_problems(connection_pool))
+    except Exception as e:
+        logger.error("❌ Could not check the database schema", error=str(e))
+        await _close_pool_and_health(health_server)
+        raise StartupError("database schema check failed") from e
+    if missing_tables:
+        logger.critical(
+            "🚨 The database lacks tables or columns this loader writes; refusing to consume. Apply the schema, then restart",
+            missing=missing_tables,
+            hint=SCHEMA_HINT,
+        )
+        await _close_pool_and_health(health_server)
+        raise StartupError("database schema missing")
+
     # Delete-reconciliation is maintenance, not ingestion, and this loader issues no DDL:
     # it probes for the column groovemap-database-schema owns and stays off until it is
     # there. Both the probe answering False and the probe itself failing leave
@@ -1814,10 +2049,17 @@ async def main() -> None:
     # The ordering guard keys on `dump_version`, a column groovemap-database-schema owns, so it is
     # probed before any consumer starts and stays off until it is there: a record older than the
     # stored row then overwrites it as before. See `_persistence`, "Ordering".
+    # A probe that errors is retried, and when it still fails the loader stops: one that cannot tell
+    # whether its guard is on must not consume, or the run stores no versions and the guard stays
+    # off for rows changed in it. A column that is truly absent answers False and loading goes on.
     try:
-        _persistence_writer.set_version_guard(await dump_version_columns_present(connection_pool, logger))
+        _persistence_writer.set_version_guard(
+            await _probe_with_retries("ordering guard probe", lambda: dump_version_columns_present(connection_pool, logger))
+        )
     except Exception as e:
-        logger.error("❌ Out-of-order guard unavailable this run", error=str(e))
+        logger.error("❌ Cannot tell whether the out-of-order guard is on, refusing to consume", error=str(e))
+        await _close_pool_and_health(health_server)
+        raise StartupError("ordering guard probe failed") from e
 
     print(STARTUP_BANNER)
 
@@ -1955,6 +2197,11 @@ async def main() -> None:
             # below: a still-subscribed consumer keeps being handed messages it
             # can only leave unacked.
             await cancel_all_consumers()
+
+            if _schema_watch is not None:
+                _schema_watch.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await _schema_watch
 
             progress_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

@@ -43,6 +43,7 @@ def started() -> Iterator[dict[str, Any]]:
         patch(f"{MODULE}.AsyncPostgreSQLPool", return_value=pool),
         patch(f"{MODULE}.AsyncResilientRabbitMQ", return_value=manager),
         patch(f"{MODULE}.MusicBrainzSQLLoaderConfig") as config_class,
+        patch(f"{MODULE}.schema_problems", AsyncMock(return_value=[])),
         patch(f"{MODULE}.reconciliation_columns_present", AsyncMock(return_value=False)),
         patch(f"{MODULE}.dump_version_columns_present", AsyncMock(return_value=False)),
         patch(f"{MODULE}.shutdown_requested", False),
@@ -78,6 +79,43 @@ def test_cli_exits_1_on_configuration_error(started: dict[str, Any]) -> None:
 def test_cli_exits_1_when_pool_initialization_fails(started: dict[str, Any]) -> None:
     started["pool"].initialize.side_effect = Exception("Cannot create pool")
     _assert_exit_1(started)
+    started["health"].stop.assert_called_once()
+
+
+def test_cli_exits_1_naming_the_schema_step_when_tables_are_missing(started: dict[str, Any]) -> None:
+    """F2: a database with no schema stops the loader before any consumer, rather than dead-lettering the dump."""
+    with patch(f"{MODULE}.schema_problems", AsyncMock(return_value=["public.provider_aliases"])), patch(f"{MODULE}.logger") as log:
+        _assert_exit_1(started)
+    assert "public.provider_aliases" in str(log.critical.call_args)
+    assert "apply-schema.py" in str(log.critical.call_args)
+    started["manager"].connect.assert_not_called()
+    started["health"].stop.assert_called_once()
+
+
+def test_cli_retries_the_schema_check_then_exits_1(started: dict[str, Any]) -> None:
+    probe = AsyncMock(side_effect=OSError("pool timeout"))
+    with patch(f"{MODULE}.schema_problems", probe):
+        _assert_exit_1(started)
+    assert probe.await_count == service.PROBE_ATTEMPTS
+    started["manager"].connect.assert_not_called()
+
+
+def test_cli_retries_a_failed_guard_probe_and_goes_on_when_it_answers(started: dict[str, Any]) -> None:
+    """F3: one dropped connection does not switch the guard off for the run."""
+    probe = AsyncMock(side_effect=[OSError("dropped"), True])
+    started["manager"].connect.return_value = None
+    with patch(f"{MODULE}.dump_version_columns_present", probe):
+        _assert_exit_1(started)  # stops later, at the AMQP step
+    assert probe.await_count == 2
+    started["manager"].connect.assert_called()
+
+
+def test_cli_exits_1_without_consuming_when_the_guard_probe_keeps_failing(started: dict[str, Any]) -> None:
+    probe = AsyncMock(side_effect=OSError("dropped"))
+    with patch(f"{MODULE}.dump_version_columns_present", probe):
+        _assert_exit_1(started)
+    assert probe.await_count == service.PROBE_ATTEMPTS
+    started["manager"].connect.assert_not_called()
     started["health"].stop.assert_called_once()
 
 

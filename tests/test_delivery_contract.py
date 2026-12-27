@@ -18,6 +18,8 @@ from psycopg.errors import (
     InvalidAuthorizationSpecification,
     OperationalError,
     ProgramLimitExceeded,
+    UndefinedColumn,
+    UndefinedTable,
 )
 
 import brainztableinator.brainztableinator as service
@@ -316,6 +318,90 @@ def test_a_spent_budget_turns_a_transient_failure_into_a_rejection(error: Except
     assert service._MusicBrainzFailureClassifier("artists", service.MAX_REQUEUES - 1)(error) is FailureKind.TRANSIENT
 
 
+def test_a_confirmed_missing_schema_is_held_never_dead_lettered_even_past_the_budget() -> None:
+    error = service.SchemaMissing(["musicbrainz.artists"])
+    assert service._MusicBrainzFailureClassifier("artists")(error) is FailureKind.TRANSIENT
+    assert service._MusicBrainzFailureClassifier("artists", service.MAX_REQUEUES + 100)(error) is FailureKind.TRANSIENT
+
+
+def test_a_missing_relation_error_alone_is_one_records_verdict() -> None:
+    """Without the probe's confirmation (`SchemaMissing`), the raw database error isolates its record."""
+    assert service._MusicBrainzFailureClassifier("artists")(UndefinedTable("relation")) is FailureKind.DETERMINISTIC
+    assert service._MusicBrainzFailureClassifier("artists")(UndefinedColumn("column")) is FailureKind.DETERMINISTIC
+
+
+@pytest.mark.asyncio
+async def test_a_held_delivery_waits_for_the_consumers_to_be_cancelled_then_requeues_unpaced() -> None:
+    classifier = service._MusicBrainzFailureClassifier("artists")
+    service._schema_paused.clear()
+    with (
+        patch.object(service, "schema_missing", ["musicbrainz.artists"]),
+        patch.object(service, "consumer_tags", {}),
+        patch.object(service.outage_backoff, "wait", AsyncMock()) as backoff,
+    ):
+        waiter = asyncio.create_task(classifier.wait_before_requeue())
+        await asyncio.sleep(0.05)
+        assert not waiter.done()
+        service._schema_paused.set()
+        await asyncio.wait_for(waiter, 3)
+    backoff.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_schema_watch_cancels_consumers_then_resubscribes_when_the_schema_returns() -> None:
+    queue = MagicMock()
+    queue.cancel = AsyncMock()
+    queue.consume = AsyncMock(return_value="tag-2")
+    answers = [["musicbrainz.artists"], []]
+    with (
+        patch.object(service, "schema_missing", ["musicbrainz.artists"]),
+        patch.object(service, "consumer_tags", {"artists": "tag-1"}),
+        patch.object(service, "queues", {"artists": queue}),
+        patch.object(service, "SCHEMA_REPROBE_START", 0.01),
+        patch.object(service, "schema_problems", AsyncMock(side_effect=answers)),
+        patch.object(service, "_register_consumer") as register,
+        patch.object(service, "_record_consumer_delta"),
+    ):
+        service._schema_paused.clear()
+        await asyncio.wait_for(service._watch_schema(), 10)
+        queue.cancel.assert_awaited_once()
+        assert queue.cancel.await_args.args[0] == "tag-1"
+        queue.consume.assert_awaited_once()
+        register.assert_called_once_with("artists", "tag-2", recovered=True)
+        assert service.schema_missing is None
+        assert service._schema_paused.is_set()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_during_a_hold_ends_the_watch_without_resubscribing() -> None:
+    queue = MagicMock()
+    queue.cancel = AsyncMock()
+    queue.consume = AsyncMock()
+    with (
+        patch.object(service, "schema_missing", ["musicbrainz.artists"]),
+        patch.object(service, "consumer_tags", {"artists": "tag-1"}),
+        patch.object(service, "queues", {"artists": queue}),
+        patch.object(service, "schema_problems", AsyncMock(return_value=["musicbrainz.artists"])),
+        patch.object(service, "_record_consumer_delta"),
+    ):
+        service._schema_paused.clear()
+        task = asyncio.create_task(service._watch_schema())
+        await asyncio.sleep(0.1)
+        with patch.object(service, "shutdown_requested", True):
+            await asyncio.wait_for(task, 5)
+        queue.consume.assert_not_awaited()
+        assert service._schema_paused.is_set()
+
+
+@pytest.mark.asyncio
+async def test_the_health_body_names_what_the_schema_lacks() -> None:
+    with patch.object(service, "schema_missing", ["musicbrainz.artists"]), patch.object(service, "connection_pool", MagicMock()):
+        health = service.get_health_data()
+    assert health["status"] == "unhealthy"
+    assert health["schema_missing"] == ["musicbrainz.artists"]
+    assert "musicbrainz.artists" in health["current_task"]
+
+
 @pytest.mark.parametrize(
     ("headers", "expected"),
     [(None, 0), ({}, 0), ({"x-acquired-count": 7}, 7), ({"x-acquired-count": 29, "x-delivery-count": 20}, 29), ({"x-acquired-count": "9"}, 0)],
@@ -462,3 +548,89 @@ async def test_health_reports_retrying_messages_and_clears_on_success_and_dead_l
         assert health["retrying_messages"]["artists"] == 0
         assert health["last_error_type"] is None
         assert health["current_task"] == "Idle - waiting for messages"
+
+
+@pytest.mark.asyncio
+async def test_a_record_is_retried_before_it_is_judged_when_the_schema_came_back() -> None:
+    """The probe runs after the error: the schema may have returned in between."""
+    attempts = AsyncMock(side_effect=[UndefinedTable("relation"), DeliveryResult(Settlement.ACK, "processed")])
+    with patch.object(service, "_handle_data_message", attempts), patch.object(service, "schema_problems", AsyncMock(return_value=[])):
+        result = await service._handle_data_message_checked(MagicMock(), "artists", MagicMock())
+    assert result.outcome == "processed"
+    assert attempts.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_record_that_fails_twice_against_a_whole_schema_is_its_own_fault() -> None:
+    attempts = AsyncMock(side_effect=[UndefinedColumn("column"), UndefinedColumn("column")])
+    with (
+        patch.object(service, "_handle_data_message", attempts),
+        patch.object(service, "schema_problems", AsyncMock(return_value=[])),
+        pytest.raises(UndefinedColumn),
+    ):
+        await service._handle_data_message_checked(MagicMock(), "artists", MagicMock())
+    assert attempts.await_count == 2
+    assert service.schema_missing is None
+
+
+@pytest.mark.asyncio
+async def test_a_record_failing_against_a_missing_schema_raises_schema_missing() -> None:
+    attempts = AsyncMock(side_effect=UndefinedTable("relation"))
+    watch = MagicMock()
+    with (
+        patch.object(service, "_handle_data_message", attempts),
+        patch.object(service, "schema_problems", AsyncMock(return_value=["musicbrainz.artists"])),
+        patch.object(service, "schema_missing", None),
+        patch.object(service, "_schema_watch", None),
+        patch.object(service, "_watch_schema", watch),
+        patch("asyncio.create_task", MagicMock()),
+        pytest.raises(service.SchemaMissing),
+    ):
+        await service._handle_data_message_checked(MagicMock(), "artists", MagicMock())
+    assert attempts.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_cancel_closes_the_connection_and_marks_the_hold_for_recovery() -> None:
+    queue = MagicMock()
+    queue.cancel = AsyncMock(side_effect=RuntimeError("channel closed"))
+    close = AsyncMock(return_value=True)
+    with (
+        patch.object(service, "consumer_tags", {"artists": "tag"}),
+        patch.object(service, "queues", {"artists": queue}),
+        patch.object(service, "close_rabbitmq_connection", close),
+        patch.object(service, "_schema_recover", False),
+    ):
+        await service._pause_consumers()
+        assert service._schema_recover is True
+    close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_the_watch_reconnects_through_recovery_when_resubscribing_fails_or_the_connection_was_closed() -> None:
+    queue = MagicMock()
+    queue.cancel = AsyncMock()
+    queue.consume = AsyncMock(side_effect=RuntimeError("channel closed"))
+    recover = AsyncMock()
+    with (
+        patch.object(service, "schema_missing", ["musicbrainz.artists"]),
+        patch.object(service, "consumer_tags", {"artists": "tag-1"}),
+        patch.object(service, "queues", {"artists": queue}),
+        patch.object(service, "SCHEMA_REPROBE_START", 0.01),
+        patch.object(service, "schema_problems", AsyncMock(return_value=[])),
+        patch.object(service, "_recover_consumers", recover),
+        patch.object(service, "_record_consumer_delta"),
+        patch.object(service, "_schema_paused_types", []),
+    ):
+        service._schema_paused.clear()
+        await asyncio.wait_for(service._watch_schema(), 10)
+    recover.assert_awaited_once_with(from_schema_watch=True)
+
+
+@pytest.mark.asyncio
+async def test_nothing_subscribes_through_recovery_during_a_hold() -> None:
+    manager = MagicMock()
+    manager.connect = AsyncMock()
+    with patch.object(service, "schema_missing", ["musicbrainz.artists"]), patch.object(service, "rabbitmq_manager", manager, create=True):
+        await service._recover_consumers()
+    manager.connect.assert_not_awaited()
