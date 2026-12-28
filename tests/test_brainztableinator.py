@@ -963,7 +963,7 @@ class TestOnDataMessage:
     ):
         """A valid data message with 'id' should call the appropriate processor."""
         mock_message = AsyncMock()
-        mock_message.body = b'{"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test Artist"}'
+        mock_message.body = b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test Artist"}'
         mock_processor = AsyncMock()
 
         with (
@@ -985,7 +985,9 @@ class TestOnDataMessage:
         ):
             await on_data_message(mock_message, "artists")
 
-            mock_processor.assert_called_once_with(mock_connection, {"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test Artist"})
+            mock_processor.assert_called_once_with(
+                mock_connection, {"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test Artist"}
+            )
             mock_message.ack.assert_called_once()
 
     @pytest.mark.asyncio
@@ -998,7 +1000,7 @@ class TestOnDataMessage:
         Leaving it unsettled defers redelivery to connection close.
         """
         mock_message = AsyncMock()
-        mock_message.body = b'{"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test Artist"}'
+        mock_message.body = b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test Artist"}'
 
         with patch("brainztableinator.brainztableinator.shutdown_requested", True):
             await on_data_message(mock_message, "artists")
@@ -1042,7 +1044,7 @@ class TestOnDataMessage:
     async def test_message_empty_id_nacks_to_dlq(self):
         """A message with empty string 'id' should be nacked (not acked) to route to DLQ."""
         mock_message = AsyncMock()
-        mock_message.body = b'{"id": "", "name": "Empty ID Artist"}'
+        mock_message.body = b'{"sha256": "hash", "id": "", "name": "Empty ID Artist"}'
 
         with (
             patch("brainztableinator.brainztableinator.shutdown_requested", False),
@@ -1060,7 +1062,7 @@ class TestOnDataMessage:
         requeue instead of deterministically failing the PostgreSQL UUID cast and churning
         through the quorum queue's redelivery limit."""
         mock_message = AsyncMock()
-        mock_message.body = b'{"id": "unknown", "name": "Missing ID Artist"}'
+        mock_message.body = b'{"sha256": "hash", "id": "unknown", "name": "Missing ID Artist"}'
 
         with (
             patch("brainztableinator.brainztableinator.shutdown_requested", False),
@@ -1076,7 +1078,7 @@ class TestOnDataMessage:
     async def test_message_truncated_id_nacks_without_requeue(self):
         """A truncated/corrupt id string that isn't a valid UUID should also be rejected."""
         mock_message = AsyncMock()
-        mock_message.body = b'{"id": "550e8400-e29b-41d4-a716", "name": "Truncated ID Artist"}'
+        mock_message.body = b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716", "name": "Truncated ID Artist"}'
 
         with (
             patch("brainztableinator.brainztableinator.shutdown_requested", False),
@@ -1095,7 +1097,7 @@ class TestOnDataMessage:
         from psycopg.errors import DataError
 
         mock_message = AsyncMock()
-        mock_message.body = b'{"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}'
+        mock_message.body = b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}'
 
         mock_pool = MagicMock()
         mock_conn = AsyncMock()
@@ -1143,7 +1145,7 @@ class TestOnDataMessage:
         from psycopg.errors import NotNullViolation
 
         mock_message = AsyncMock()
-        mock_message.body = b'{"id": "550e8400-e29b-41d4-a716-446655440000"}'
+        mock_message.body = b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000"}'
 
         mock_pool = MagicMock()
         mock_conn = AsyncMock()
@@ -1181,7 +1183,7 @@ class TestOnDataMessage:
     async def test_no_processor_for_data_type_nacks(self):
         """Unknown data type with no processor should nack without requeue."""
         mock_message = AsyncMock()
-        mock_message.body = b'{"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}'
+        mock_message.body = b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}'
 
         mock_pool = MagicMock()
         mock_conn = AsyncMock()
@@ -1211,7 +1213,7 @@ class TestOnDataMessage:
     async def test_connection_pool_none_nacks_with_requeue(self):
         """When connection_pool is None, message should be nacked with requeue."""
         mock_message = AsyncMock()
-        mock_message.body = b'{"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}'
+        mock_message.body = b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}'
 
         with (
             patch("brainztableinator.brainztableinator.shutdown_requested", False),
@@ -1237,7 +1239,7 @@ class TestOnDataMessage:
         from psycopg.errors import OperationalError
 
         mock_message = AsyncMock()
-        mock_message.body = b'{"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}'
+        mock_message.body = b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}'
 
         mock_pool = MagicMock()
         mock_conn = AsyncMock()
@@ -1283,7 +1285,7 @@ class TestOnDataMessage:
         from brainztableinator._persistence import PostgreSQLMusicBrainzWriter
 
         mock_message = AsyncMock()
-        mock_message.body = b'{"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}'
+        mock_message.body = b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}'
         mock_message.headers = {}
 
         mock_cursor = AsyncMock()
@@ -2596,7 +2598,7 @@ class TestOnDataMessageExtended:
         from psycopg.errors import InterfaceError
 
         mock_message = AsyncMock()
-        mock_message.body = json.dumps({"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}).encode()
+        mock_message.body = json.dumps({"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}).encode()
 
         mock_pool = MagicMock()
         mock_pool.connection.side_effect = InterfaceError("Interface error")
@@ -2622,7 +2624,7 @@ class TestOnDataMessageExtended:
     async def test_handles_generic_exception_nack_without_requeue(self) -> None:
         """A non-database exception is dead-lettered at once, where the purge veto sees it."""
         mock_message = AsyncMock()
-        mock_message.body = json.dumps({"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}).encode()
+        mock_message.body = json.dumps({"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}).encode()
 
         mock_pool = MagicMock()
         mock_pool.connection.side_effect = Exception("Unexpected failure")
@@ -2650,7 +2652,7 @@ class TestOnDataMessageExtended:
         from psycopg.errors import OperationalError
 
         mock_message = AsyncMock()
-        mock_message.body = json.dumps({"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}).encode()
+        mock_message.body = json.dumps({"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}).encode()
         mock_message.nack.side_effect = Exception("Nack failed")
 
         mock_pool = MagicMock()
@@ -2681,7 +2683,7 @@ class TestOnDataMessageExtended:
         """Test that progress is logged at the correct interval."""
 
         mock_message = AsyncMock()
-        mock_message.body = json.dumps({"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test Artist"}).encode()
+        mock_message.body = json.dumps({"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test Artist"}).encode()
 
         mock_pool = MagicMock()
         mock_conn = AsyncMock()
@@ -4101,7 +4103,7 @@ class TestOutageRequeueBackoff:
         from psycopg.errors import OperationalError
 
         mock_message = AsyncMock()
-        mock_message.body = b'{"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}'
+        mock_message.body = b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}'
         backoff = OutageBackoff("test", initial_delay=7.0, max_delay=7.0)
 
         with (
@@ -4127,7 +4129,7 @@ class TestOutageRequeueBackoff:
         from common.outage_backoff import OutageBackoff
 
         mock_message = AsyncMock()
-        mock_message.body = b'{"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}'
+        mock_message.body = b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}'
         backoff = OutageBackoff("test", initial_delay=3.0, max_delay=3.0)
 
         with (
@@ -4151,7 +4153,7 @@ class TestOutageRequeueBackoff:
         from common.outage_backoff import OutageBackoff
 
         mock_message = AsyncMock()
-        mock_message.body = b'{"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}'
+        mock_message.body = b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}'
         backoff = OutageBackoff("test")
         backoff.next_delay()
 

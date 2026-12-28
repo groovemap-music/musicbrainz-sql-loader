@@ -167,6 +167,20 @@ changed it, and:
 - A record with the same or a newer version is written as before. The version is not part of the
   no-op comparison, so an unchanged reload still writes nothing and the row keeps the version of
   its last change. Every dump since then carried the same content, so this is enough.
+- A change in a record's relationships or external links alone counts as a change to the row.
+  Those are written to their own tables, not to `data`, so the loader stores a digest of them in
+  `data._children_sha256` and the upsert fires when it differs. The digest sorts the entries and
+  their keys, so the same record with its relations in another order is not a change, and it is
+  always stored (a record with no children has a fixed one), so a row written before the key
+  existed differs from the first record after the upgrade whatever that record carries. This does
+  not rest on the producer's `sha256`, which the validator still requires: a record without one
+  is dead-lettered on its first delivery with `ValidationError` and the log line `Nacking record
+  with no sha256`. The cost is one rewrite of every entity row on the first load after upgrading
+  (a longer first load, and dead tuples that autovacuum reclaims). No link event is written for
+  it, since the Discogs id did not change. Nothing in this repository or its contracts reads a
+  key of `musicbrainz.*.data`, so the extra key is invisible to readers. Advancing `dump_version`
+  from the child rows written in the same transaction would avoid the rewrite, but the child
+  writers only insert, so a record that drops a relation would not be seen; the digest is.
 - Only versions shaped `YYYYMMDD` or `YYYYMMDD-HHMMSS` order a record. They are compared as bytes
   (`COLLATE "C"`), which for these shapes is dump order. A record with no version, or another
   shape, never replaces a row that has one: it predates the producer stamping versions. A row

@@ -120,7 +120,7 @@ async def test_new_extraction_record_resets_completion_and_old_timer() -> None:
     queue = AsyncMock()
     processor = AsyncMock()
     pool = _processor_pool()
-    message = AsyncMock(body=b'{"id":"0c47780c-ae46-43bb-bd7c-c20b56ab2dd0","name":"Next extraction artist"}')
+    message = AsyncMock(body=b'{"sha256": "hash", "id": "0c47780c-ae46-43bb-bd7c-c20b56ab2dd0","name":"Next extraction artist"}')
     with (
         patch.object(service, "CONSUMER_CANCEL_DELAY", 0.05),
         patch.object(service, "PROCESSORS", {"artists": processor}),
@@ -153,7 +153,7 @@ async def test_new_record_interrupting_cancel_requires_broker_recovery() -> None
     queue = MagicMock(cancel=AsyncMock(side_effect=cancel))
     processor = AsyncMock()
     pool = _processor_pool()
-    message = AsyncMock(body=b'{"id":"0c47780c-ae46-43bb-bd7c-c20b56ab2dd0","name":"Next extraction artist"}')
+    message = AsyncMock(body=b'{"sha256": "hash", "id": "0c47780c-ae46-43bb-bd7c-c20b56ab2dd0","name":"Next extraction artist"}')
     with (
         patch.object(service, "CONSUMER_CANCEL_DELAY", 0),
         patch.object(service, "PROCESSORS", {"artists": processor}),

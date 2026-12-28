@@ -13,7 +13,7 @@ from common import WriteAdmission
 import brainztableinator.brainztableinator as service
 
 
-VALID_BODY = b'{"id":"550e8400-e29b-41d4-a716-446655440000","name":"Test"}'
+VALID_BODY = b'{"sha256":"hash","id":"550e8400-e29b-41d4-a716-446655440000","name":"Test"}'
 
 
 def _message() -> Any:

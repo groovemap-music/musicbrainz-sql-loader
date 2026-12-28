@@ -3,6 +3,19 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## Unreleased
+
+### Release notes
+
+#### Breaking changes
+
+- **A record without `sha256` is dead-lettered.** The producer's event schema requires it on every record, and `musicbrainz-ingestion` v0.6.1 and later always sends it. A record without one, or with one that is not a non-empty string, is refused on its first delivery with `ValidationError`, before a database connection is taken. Fix the producer, not the loader.
+
+#### Other changes
+
+- **A change in a record's relationships or external links alone now advances the stored `dump_version`.** Before, only a changed entity field or a changed producer `sha256` did, so an older record replayed after such a change brought back the relationships and links the newer dump dropped. The loader now stores a digest of the two lists in `data._children_sha256`, independent of the producer's hash. The digest is order-independent, so a reload with the same relations in another order changes nothing. **One-time cost:** the first load after upgrading rewrites every entity row once, because each row's `data` gains the key. Expect a longer first load and table bloat until autovacuum catches up. No link event is written for it. Later loads skip unchanged rows as before.
+- The README sample message carries `dump_version`, `sha256`, one relation and one external link, and step 4 prints those rows.
+
 ## v0.10.0 (2026-12-25)
 
 ### Release notes

@@ -16,6 +16,7 @@ from brainztableinator._record_processing import (
     MusicBrainzRecordProcessor,
     _AliasConflictSummary,
     _legacy_identifiers_block,
+    children_digest,
     json_type_name,
     malformed_child_rows,
 )
@@ -87,7 +88,11 @@ async def test_record_processor_maps_an_artist_before_delegating_writes() -> Non
     assert values[13] == []
     # The stored document keeps everything the record carried except the two keys that are
     # written to their own tables; the caller's record is left untouched.
-    assert values[15] == {key: value for key, value in record.items() if key not in ("relations", "external_links")}
+    # They come back as one digest, so a change in them alone is a change to the row.
+    assert values[15] == {
+        **{key: value for key, value in record.items() if key not in ("relations", "external_links")},
+        "_children_sha256": children_digest(record),
+    }
     assert "relations" in record
     assert "relations" not in values[15]
     assert "external_links" not in values[15]

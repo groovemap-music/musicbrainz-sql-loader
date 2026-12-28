@@ -94,7 +94,8 @@ class Stack:
     deliveries: list[float] = field(default_factory=list)
 
     async def publish(self, body: dict[str, Any]) -> None:
-        await self.publish_raw(json.dumps(body).encode())
+        """Publish a record as the producer does: with the `sha256` its event schema requires."""
+        await self.publish_raw(json.dumps({"sha256": "fixture-hash", **body}).encode())
 
     async def publish_raw(self, body: bytes) -> None:
         message = aio_pika.Message(body, delivery_mode=aio_pika.DeliveryMode.PERSISTENT)
@@ -277,12 +278,13 @@ async def test_records_that_can_never_be_written_are_dead_lettered_at_once(stack
     """
 
     def artist(**fields: Any) -> bytes:
-        return json.dumps({"id": str(uuid.uuid4()), "name": "poison", **fields}).encode()
+        return json.dumps({"sha256": "fixture-hash", "id": str(uuid.uuid4()), "name": "poison", **fields}).encode()
 
     poison = [
         b"not json",
         json.dumps({"name": "no id"}).encode(),
-        json.dumps({"id": "not-a-uuid", "name": "bad id"}).encode(),
+        json.dumps({"sha256": "fixture-hash", "id": "not-a-uuid", "name": "bad id"}).encode(),
+        json.dumps({"id": str(uuid.uuid4()), "name": "no hash"}).encode(),
         artist(name="nul\u0000byte"),
         artist(discogs_artist_id="abc"),
         b"[]",

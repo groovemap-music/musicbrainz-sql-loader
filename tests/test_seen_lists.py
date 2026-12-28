@@ -26,7 +26,7 @@ from brainztableinator._persistence import (
     PostgreSQLMusicBrainzWriter,
 )
 from brainztableinator._reconciliation import StaleChildRowPurge
-from brainztableinator._record_processing import _stored_data
+from brainztableinator._record_processing import _stored_data, children_digest
 from brainztableinator._seen_lists import (
     DEFAULT_KEEPER_INTERVAL_S,
     DEFAULT_RELOAD_MODE,
@@ -286,7 +286,24 @@ class TestChildRowWrites:
     def test_the_dump_version_is_not_stored_in_the_entity_document(self) -> None:
         record = {"id": "x", "sha256": "abc", "dump_version": "20261101-001001", "name": "A", "relations": [], "external_links": []}
 
-        assert _stored_data(record) == {"id": "x", "sha256": "abc", "name": "A"}
+        stored = _stored_data(record)
+        assert {key: value for key, value in stored.items() if key != "_children_sha256"} == {"id": "x", "sha256": "abc", "name": "A"}
+        assert "relations" not in stored
+        assert "external_links" not in stored
+
+    def test_the_children_digest_ignores_order_and_follows_content(self) -> None:
+        a = {"target_mbid": "1", "type": "member of", "attributes": []}
+        b = {"target_mbid": "2", "type": "member of", "attributes": []}
+        link = {"url": "https://example.org/a", "service": "homepage"}
+        base = {"id": "x", "relations": [a, b], "external_links": [link]}
+
+        assert children_digest(base) == children_digest(
+            {"external_links": [dict(reversed(link.items()))], "relations": [dict(reversed(b.items())), a]}
+        )
+        assert children_digest(base) != children_digest({**base, "relations": [a]})
+        assert children_digest(base) != children_digest({**base, "external_links": []})
+        assert children_digest({"id": "x"}) == children_digest({"id": "x", "relations": [], "external_links": []})
+        assert children_digest({"id": "x"}) != children_digest(base)
 
 
 # ── The purges ──────────────────────────────────────────────────────────────

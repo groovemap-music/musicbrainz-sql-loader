@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import time
 from collections import Counter
@@ -212,9 +214,35 @@ _ENVELOPE_KEYS = frozenset({"dump_version"})
 _UNSTORED_KEYS = _CHILD_ROW_KEYS | _ENVELOPE_KEYS
 
 
+# The children are not stored in `data`, so a change in them alone would leave the row looking
+# unchanged: the upsert would not fire, the stored `dump_version` would not advance, and an older
+# replay would pass the ordering guard and bring back what the newer dump dropped. A digest of
+# them stands in. It is canonical (keys sorted, entries sorted, so the same record in another
+# order is not a change, which is the trap the envelope comment above describes) and is always
+# stored, even for a record with no child rows: a row written before this key existed then differs
+# from the first record after the upgrade whatever that record carries, so the one transition that
+# would otherwise rest on the producer's `sha256` alone is covered too.
+CHILDREN_DIGEST_KEY = "_children_sha256"
+
+
+def children_digest(record: dict[str, Any]) -> str:
+    """Return a hash of the record's relations and external links; a record with neither has a fixed one."""
+    parts: dict[str, list[str]] = {}
+    for key in sorted(_CHILD_ROW_KEYS):
+        rows = record.get(key)
+        if isinstance(rows, list) and rows:
+            parts[key] = sorted(json.dumps(row, sort_keys=True, separators=(",", ":"), default=str) for row in rows)
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def _stored_data(record: dict[str, Any]) -> dict[str, Any]:
-    """Return the record as the entity's `data` document, without child rows or per-dump envelope fields."""
-    return {key: value for key, value in record.items() if key not in _UNSTORED_KEYS}
+    """Return the record as the entity's `data` document, without child rows or per-dump envelope fields.
+
+    The child rows come back as `_children_sha256`, so a change in them alone is a change to the row.
+    """
+    data = {key: value for key, value in record.items() if key not in _UNSTORED_KEYS}
+    data[CHILDREN_DIGEST_KEY] = children_digest(record)
+    return data
 
 
 def _life_span(record: dict[str, Any]) -> dict[str, Any]:

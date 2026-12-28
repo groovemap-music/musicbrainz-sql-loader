@@ -35,7 +35,7 @@ class _UnreviewedClassError(OperationalError):
     sqlstate = "XX001"
 
 
-VALID_BODY = b'{"id":"550e8400-e29b-41d4-a716-446655440000","name":"Artist"}'
+VALID_BODY = b'{"sha256":"hash","id":"550e8400-e29b-41d4-a716-446655440000","name":"Artist"}'
 
 
 class StrictDelivery:
@@ -99,7 +99,15 @@ async def test_ack_uses_one_transaction_and_one_terminal_call() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "body",
-    [b'{"name":"missing"}', b'{"id":""}', b'{"id":"not-a-uuid"}'],
+    [
+        b'{"name":"missing"}',
+        b'{"id":""}',
+        b'{"id":"not-a-uuid"}',
+        # The producer's event schema requires `sha256`; a record without it is dead-lettered by name.
+        b'{"id":"550e8400-e29b-41d4-a716-446655440000","name":"no hash"}',
+        b'{"sha256":"","id":"550e8400-e29b-41d4-a716-446655440000"}',
+        b'{"sha256":7,"id":"550e8400-e29b-41d4-a716-446655440000"}',
+    ],
 )
 async def test_invalid_input_is_rejected_once(body: bytes) -> None:
     delivery = StrictDelivery(body)
@@ -122,27 +130,27 @@ _POISON_ID = "550e8400-e29b-41d4-a716-446655440000"
         pytest.param(b"7", {"body_type": "number"}, id="number"),
         pytest.param(b"true", {"body_type": "boolean"}, id="boolean"),
         pytest.param(
-            f'{{"id":"{_POISON_ID}","relations":"oops"}}'.encode(),
+            f'{{"sha256":"hash","id":"{_POISON_ID}","relations":"oops"}}'.encode(),
             {"error": "relations: must be an array of objects, not string"},
             id="relations-string",
         ),
         pytest.param(
-            f'{{"id":"{_POISON_ID}","relations":[null]}}'.encode(),
+            f'{{"sha256":"hash","id":"{_POISON_ID}","relations":[null]}}'.encode(),
             {"error": "relations[0]: must be an object, not null"},
             id="relations-null-entry",
         ),
         pytest.param(
-            f'{{"id":"{_POISON_ID}","relations":null}}'.encode(),
+            f'{{"sha256":"hash","id":"{_POISON_ID}","relations":null}}'.encode(),
             {"error": "relations: must be an array of objects, not null"},
             id="relations-null",
         ),
         pytest.param(
-            f'{{"id":"{_POISON_ID}","external_links":{{"url":"https://example.com"}}}}'.encode(),
+            f'{{"sha256":"hash","id":"{_POISON_ID}","external_links":{{"url":"https://example.com"}}}}'.encode(),
             {"error": "external_links: must be an array of objects, not object"},
             id="external-links-object",
         ),
         pytest.param(
-            f'{{"id":"{_POISON_ID}","external_links":[{{"url":"https://example.com","service":"homepage"}},"x"]}}'.encode(),
+            f'{{"sha256":"hash","id":"{_POISON_ID}","external_links":[{{"url":"https://example.com","service":"homepage"}},"x"]}}'.encode(),
             {"error": "external_links[1]: must be an object, not string"},
             id="external-links-string-entry",
         ),
@@ -182,7 +190,9 @@ async def test_a_record_that_can_never_be_written_is_dead_lettered_at_once(body:
 @pytest.mark.asyncio
 async def test_well_formed_child_rows_reach_the_write() -> None:
     """The shape check refuses only what cannot be written: empty and absent lists pass."""
-    body = f'{{"id":"{_POISON_ID}","relations":[],"external_links":[{{"url":"https://example.com","service":"homepage"}}]}}'.encode()
+    body = (
+        f'{{"sha256": "hash", "id": "{_POISON_ID}","relations":[],"external_links":[{{"url":"https://example.com","service":"homepage"}}]}}'.encode()
+    )
     delivery = StrictDelivery(body)
     pool, _ = _pool()
     processor = AsyncMock()
@@ -508,7 +518,7 @@ async def test_health_reports_retrying_messages_and_clears_on_success_and_dead_l
     failing = MagicMock()
     failing.connection.side_effect = OperationalError("password=hunter2 host=db.internal offline")
     other_id = "650e8400-e29b-41d4-a716-446655440001"
-    body_two = f'{{"id":"{other_id}","name":"Two"}}'.encode()
+    body_two = f'{{"sha256":"hash","id":"{other_id}","name":"Two"}}'.encode()
     p = _health_state()
     with p[0], p[1], p[2], p[3], p[4], p[5], p[6], patch.object(service, "connection_pool", failing):
         idle = service.get_health_data()

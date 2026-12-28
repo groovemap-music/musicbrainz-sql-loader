@@ -1634,6 +1634,15 @@ async def _handle_data_message(
         logger.error("❌ No processor for data type", data_type=data_type)
         return _reject(data_type, "UnknownEntity")
 
+    sha256 = data.get("sha256")
+    if not isinstance(sha256, str) or not sha256:
+        # The producer's event schema requires it on every record. Refused by name rather than
+        # written without it: a record the loader cannot compare is one it cannot order.
+        logger.error(
+            "❌ Nacking record with no sha256", data_type=data_type, data_id=data_id, error=f"sha256: required, not {json_type_name(sha256)}"
+        )
+        return _reject(data_type, "ValidationError")
+
     malformed = malformed_child_rows(data)
     if malformed is not None:
         # Checked before a connection is taken: the write would fail on it every time.

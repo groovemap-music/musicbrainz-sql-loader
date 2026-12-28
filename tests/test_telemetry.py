@@ -151,7 +151,7 @@ class TestPipelineMessageMetrics:
 
     @pytest.mark.asyncio
     async def test_successful_processing_records_processed_outcome(self, collector: Collector) -> None:
-        mock_message = _valid_message(b'{"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test Artist"}')
+        mock_message = _valid_message(b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test Artist"}')
         mock_conn = AsyncMock()
         mock_pool = _connected_pool(mock_conn)
         mock_processor = AsyncMock()
@@ -222,7 +222,7 @@ class TestPipelineMessageMetrics:
 
     @pytest.mark.asyncio
     async def test_data_error_records_failed_outcome_with_exception_class_name(self, collector: Collector) -> None:
-        mock_message = _valid_message(b'{"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}')
+        mock_message = _valid_message(b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test"}')
         mock_conn = AsyncMock()
         mock_pool = _connected_pool(mock_conn)
         mock_processor = AsyncMock(side_effect=IntegrityError("boom"))
@@ -242,7 +242,7 @@ class TestPipelineMessageMetrics:
 
     @pytest.mark.asyncio
     async def test_shutdown_requested_records_nothing(self, collector: Collector) -> None:
-        mock_message = _valid_message(b'{"id": "550e8400-e29b-41d4-a716-446655440000"}')
+        mock_message = _valid_message(b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000"}')
 
         with patch("brainztableinator.brainztableinator.shutdown_requested", True):
             await on_data_message(mock_message, "artists")
@@ -486,7 +486,7 @@ class TestConsumerSpan:
         """The whole point of the wave-2 adoption: one trace from the extractor's publish to
         this consumer, carried by the traceparent the broker delivered."""
         message = _valid_message(
-            b'{"id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test Artist"}',
+            b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000", "name": "Test Artist"}',
             headers={"traceparent": UPSTREAM_TRACEPARENT},
         )
 
@@ -510,7 +510,7 @@ class TestConsumerSpan:
     async def test_bytes_traceparent_joins_the_same_trace(self, collector: Collector) -> None:
         """Some AMQP clients hand header values back as bytes; the trace must survive that."""
         message = _valid_message(
-            b'{"id": "550e8400-e29b-41d4-a716-446655440000"}',
+            b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000"}',
             headers={"traceparent": UPSTREAM_TRACEPARENT.encode()},
         )
 
@@ -522,7 +522,7 @@ class TestConsumerSpan:
 
     @pytest.mark.asyncio
     async def test_a_message_without_headers_starts_a_new_trace(self, collector: Collector) -> None:
-        message = _valid_message(b'{"id": "550e8400-e29b-41d4-a716-446655440000"}', headers=None)
+        message = _valid_message(b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000"}', headers=None)
 
         await _deliver_artist(message, AsyncMock())
 
@@ -534,7 +534,7 @@ class TestConsumerSpan:
     @pytest.mark.asyncio
     async def test_a_malformed_traceparent_starts_a_new_trace(self, collector: Collector) -> None:
         """An unreadable trace context must not fail the message that delivered it."""
-        message = _valid_message(b'{"id": "550e8400-e29b-41d4-a716-446655440000"}', headers={"traceparent": "not-a-traceparent"})
+        message = _valid_message(b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000"}', headers={"traceparent": "not-a-traceparent"})
 
         await _deliver_artist(message, AsyncMock())
 
@@ -562,7 +562,7 @@ class TestConsumerSpan:
 
     @pytest.mark.asyncio
     async def test_shutdown_requested_opens_no_span(self, collector: Collector) -> None:
-        message = _valid_message(b'{"id": "550e8400-e29b-41d4-a716-446655440000"}')
+        message = _valid_message(b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000"}')
 
         with patch("brainztableinator.brainztableinator.shutdown_requested", True):
             await on_data_message(message, "artists")
@@ -639,7 +639,7 @@ class TestBatchFlushSpans:
             await _insert_relationships(conn, record["id"], "artist", rels)
 
         message = _valid_message(
-            b'{"id": "550e8400-e29b-41d4-a716-446655440000"}',
+            b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000"}',
             headers={"traceparent": UPSTREAM_TRACEPARENT},
         )
         await _deliver_artist(message, processor, conn=mock_conn)
@@ -722,7 +722,7 @@ class TestSpanNesting:
             health_check_interval=3600,
         )
         message = _valid_message(
-            b'{"id": "550e8400-e29b-41d4-a716-446655440000"}',
+            b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000"}',
             headers={"traceparent": UPSTREAM_TRACEPARENT},
         )
 
@@ -847,7 +847,7 @@ class TestTracingSwitches:
                 probe.end()
 
             message = _valid_message(
-                b'{"id": "550e8400-e29b-41d4-a716-446655440000"}',
+                b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000"}',
                 headers={"traceparent": UPSTREAM_TRACEPARENT},
             )
             processor = AsyncMock()
@@ -881,7 +881,7 @@ class TestTracingSwitches:
 
             bt.reset_metric_instruments()
             message = _valid_message(
-                b'{"id": "550e8400-e29b-41d4-a716-446655440000"}',
+                b'{"sha256": "hash", "id": "550e8400-e29b-41d4-a716-446655440000"}',
                 headers={"traceparent": UPSTREAM_TRACEPARENT},
             )
             processor = AsyncMock()
