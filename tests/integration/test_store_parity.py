@@ -518,7 +518,7 @@ _ENRICHER_HANDLERS = {
 
 async def _deliver(data_type: str, payload: dict[str, Any], pool: AsyncPostgreSQLPool, driver: Any, purge: StaleChildRowPurge) -> None:
     """Hand one event to both services' real delivery handlers, loader first."""
-    body = dumps(payload)
+    body = dumps({"sha256": "parity-fixture-hash", **payload})
 
     with (
         patch.object(loader, "shutdown_requested", False),

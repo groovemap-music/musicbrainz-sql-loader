@@ -138,7 +138,7 @@ async def test_real_consumers_bound_writes_and_recover_cancelled_delivery() -> N
                 for data_type in service.MUSICBRAINZ_DATA_TYPES:
                     for _ in range(4):
                         record_id = str(uuid.uuid4())
-                        body = (f'{{"id":"{record_id}","name":"load","entity":"{data_type}"}}').encode()
+                        body = (f'{{"sha256":"hash","id":"{record_id}","name":"load","entity":"{data_type}"}}').encode()
                         await channel.default_exchange.publish(aio_pika.Message(body=body), routing_key=queues[data_type].name)
                 for _ in range(100):
                     if await _count_rows(dsn, schema) == 16:
@@ -194,7 +194,7 @@ async def test_real_consumers_bound_writes_and_recover_cancelled_delivery() -> N
                 with patch.object(service, "on_data_message", capture_handler_task), patch.dict(service.PROCESSORS, {"artists": block}):
                     first_consumer_tag = await recovery_queue.consume(service.make_data_handler("artists"))
                     await recovery_channel.default_exchange.publish(
-                        aio_pika.Message(body=f'{{"id":"{recovery_id}","name":"recovery","entity":"artists"}}'.encode()),
+                        aio_pika.Message(body=f'{{"sha256":"hash","id":"{recovery_id}","name":"recovery","entity":"artists"}}'.encode()),
                         routing_key=recovery_queue.name,
                     )
                     await asyncio.wait_for(started.wait(), timeout=5)

@@ -955,7 +955,7 @@ class TestServiceLatching:
         monkeypatch.setattr(service, "stale_row_purge", purge)
         monkeypatch.setattr(service, "shutdown_requested", False)
         message = AsyncMock()
-        message.body = b'{"id": "not-a-uuid", "name": "Artist"}'
+        message.body = b'{"sha256": "hash", "id": "not-a-uuid", "name": "Artist"}'
         message.headers = {}
 
         result = await service.on_data_message(message, "artists")
@@ -984,7 +984,7 @@ class TestServiceLatching:
             AsyncMock(side_effect=IntegrityError("duplicate key value violates unique constraint")),
         )
         message = AsyncMock()
-        message.body = b'{"id": "0e2b0f6e-0000-4000-8000-000000000000", "name": "Artist"}'
+        message.body = b'{"sha256": "hash", "id": "0e2b0f6e-0000-4000-8000-000000000000", "name": "Artist"}'
         message.headers = {}
         marked_when_settled: list[frozenset[str]] = []
         message.nack.side_effect = lambda **_kwargs: marked_when_settled.append(purge.dead_lettered)
@@ -1045,7 +1045,7 @@ class TestTheDeadLetterVetoIsRecordedBeforeSettlement:
             pytest.param(b'{"name": "no id"}', "artists", "ValidationError", id="missing id"),
             pytest.param(b'{"id": ""}', "artists", "ValidationError", id="empty id"),
             pytest.param(b'{"id": "not-a-uuid"}', "artists", "ValidationError", id="non-UUID id"),
-            pytest.param(b'{"id": "0e2b0f6e-0000-4000-8000-000000000000"}', "sleeves", "UnknownEntity", id="unknown entity"),
+            pytest.param(b'{"sha256": "hash", "id": "0e2b0f6e-0000-4000-8000-000000000000"}', "sleeves", "UnknownEntity", id="unknown entity"),
         ],
     )
     @pytest.mark.asyncio
@@ -1096,7 +1096,7 @@ def _record_delivery(record_id: str = R1) -> AsyncMock:
     import meteorjson
 
     message = AsyncMock()
-    message.body = meteorjson.dumps({"id": record_id, "name": "R1"})
+    message.body = meteorjson.dumps({"sha256": "hash", "id": record_id, "name": "R1"})
     message.headers = {}
     return message
 

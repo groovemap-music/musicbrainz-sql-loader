@@ -16,7 +16,7 @@ async def test_shutdown_guard_leaves_repeated_deliveries_unsettled() -> None:
     messages = []
     with patch.object(service, "shutdown_requested", True), patch.object(service, "logger"):
         for _ in range(25):
-            message = AsyncMock(body=b'{"id":"1"}', routing_key="artists")
+            message = AsyncMock(body=b'{"sha256": "hash", "id": "1"}', routing_key="artists")
             await _dispatch(message)
             messages.append(message)
     assert not any(message.nack.called or message.ack.called for message in messages)

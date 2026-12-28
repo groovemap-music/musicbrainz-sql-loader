@@ -116,13 +116,18 @@ STARTUP_DELAY=0 uv run musicbrainz-sql-loader
 
 ```bash publish
 uv run python scripts/publish-sample-artist.py
-docker exec msl-postgres psql -U postgres -c "SELECT mbid, name, type, area FROM musicbrainz.artists"
+docker exec msl-postgres psql -U postgres -c "SELECT mbid, name, type, area, dump_version FROM musicbrainz.artists"
+docker exec msl-postgres psql -U postgres -c "SELECT relationship_type, target_entity_type, target_mbid FROM musicbrainz.relationships"
+docker exec msl-postgres psql -U postgres -c "SELECT service_name, url FROM musicbrainz.external_links"
 ```
 
-   After a moment the query returns one row, `Nirvana`, `Group`, `United States`. The message
-   is the artist record `scripts/publish-sample-artist.py` builds: `id` (the MBID), `name`,
-   `sort_name`, `mb_type`, `area`, `begin_date`, `end_date` and `ended`. Publishing it again
-   changes nothing.
+   After a moment the first query returns one row, `Nirvana`, `Group`, `United States`, with
+   `dump_version` `20261201`. The second returns its one `member of band` relationship and the
+   third its one `official homepage` link. The message is the artist record
+   `scripts/publish-sample-artist.py` builds: `id` (the MBID), `name`, `sort_name`, `mb_type`,
+   `area`, `begin_date`, `end_date`, `ended`, `dump_version`, `sha256`, `relations` and
+   `external_links`. A record without `sha256` is dead-lettered. Publishing it again changes
+   nothing.
 
 5. Stop the loader with Ctrl+C, then remove both containers and their volumes:
 

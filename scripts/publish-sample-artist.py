@@ -23,6 +23,13 @@ SAMPLE_ARTIST = {
     "begin_date": "1987",
     "end_date": "1994-04-05",
     "ended": True,
+    # What the producer stamps on every record: the dump it came from and a content hash (required;
+    # the loader dead-letters a record without one), so the first load exercises the ordering guard.
+    "dump_version": "20261201",
+    "sha256": "0f5d2a3c4b1e6a7988c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2",
+    # One relationship and one external link, written to their own tables.
+    "relations": [{"target_mbid": "a3cb23fc-acd3-4ce0-8f36-1e5aa6a18432", "target_type": "artist", "type": "member of band"}],
+    "external_links": [{"url": "https://www.nirvana.com/", "service": "official homepage"}],
 }
 
 

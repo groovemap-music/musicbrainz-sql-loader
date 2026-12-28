@@ -26,7 +26,7 @@ pytestmark = pytest.mark.integration
 
 class StrictDelivery:
     def __init__(self) -> None:
-        self.body = b'{"id":"550e8400-e29b-41d4-a716-446655440000","name":"Artist"}'
+        self.body = b'{"sha256":"hash","id":"550e8400-e29b-41d4-a716-446655440000","name":"Artist"}'
         self.headers: dict[str, Any] = {}
         self.calls: list[tuple[str, bool | None]] = []
 

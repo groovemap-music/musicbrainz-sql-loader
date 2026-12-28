@@ -200,3 +200,142 @@ class _NullLogger:
 
     def error(self, *_args: Any, **_kwargs: Any) -> None:
         return None
+
+
+# ── A change in the child rows alone ────────────────────────────────────────
+# The record's `sha256` is held constant in these, as it is for a producer whose hash does not
+# cover the children: the loader's own digest of them must be what moves the stored version.
+
+TARGET_A = "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4a5b"
+TARGET_B = "2a3b4c5d-6e7f-4a89-9bab-1c2d3e4f5a6b"
+TARGET_C = "3b4c5d6e-7f80-4b9a-8cbc-2d3e4f5a6b7c"
+
+
+def _artist(dump_version: str, *, relations: list[dict[str, Any]] | None = None, links: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "mbid": MBID,
+        "name": "Artist C",
+        "discogs_artist_id": 500,
+        "sha256": "same-for-every-dump",
+        "dump_version": dump_version,
+    }
+    if relations is not None:
+        record["relations"] = relations
+    if links is not None:
+        record["external_links"] = links
+    return record
+
+
+def _relation(target: str) -> dict[str, Any]:
+    return {"target_mbid": target, "target_type": "label", "type": "contract"}
+
+
+def _link(name: str) -> dict[str, Any]:
+    return {"url": f"https://example.org/{name}", "service": "homepage"}
+
+
+async def _artist_version(conn: psycopg.AsyncConnection[Any]) -> str | None:
+    async with conn.cursor() as cursor:
+        await cursor.execute("SELECT dump_version FROM musicbrainz.artists WHERE mbid = %s", (MBID,))
+        row = await cursor.fetchone()
+    assert row is not None
+    return row[0]
+
+
+async def _targets(conn: psycopg.AsyncConnection[Any]) -> list[str]:
+    async with conn.cursor() as cursor:
+        await cursor.execute("SELECT target_mbid::text FROM musicbrainz.relationships WHERE source_mbid = %s ORDER BY 1", (MBID,))
+        return [row[0] for row in await cursor.fetchall()]
+
+
+async def _urls(conn: psycopg.AsyncConnection[Any]) -> list[str]:
+    async with conn.cursor() as cursor:
+        await cursor.execute("SELECT url FROM musicbrainz.external_links WHERE mbid = %s ORDER BY 1", (MBID,))
+        return [row[0] for row in await cursor.fetchall()]
+
+
+async def _process(conn: psycopg.AsyncConnection[Any], record: dict[str, Any]) -> None:
+    await _processor(guarded=True).process_artist(conn, record)
+
+
+async def test_a_new_relation_alone_advances_the_stored_version(conn: psycopg.AsyncConnection[Any]) -> None:
+    await _add_dump_version_columns(conn)
+    await _process(conn, _artist(V1, relations=[_relation(TARGET_A)]))
+    await _process(conn, _artist(V2, relations=[_relation(TARGET_B)]))
+
+    assert await _artist_version(conn) == V2
+
+    await _process(conn, _artist(V1, relations=[_relation(TARGET_C)]))
+
+    assert await _targets(conn) == sorted([TARGET_A, TARGET_B])
+
+
+async def test_a_new_link_alone_advances_the_stored_version(conn: psycopg.AsyncConnection[Any]) -> None:
+    await _add_dump_version_columns(conn)
+    await _process(conn, _artist(V1, links=[_link("a")]))
+    await _process(conn, _artist(V2, links=[_link("b")]))
+
+    assert await _artist_version(conn) == V2
+
+    await _process(conn, _artist(V1, links=[_link("c")]))
+
+    assert await _urls(conn) == ["https://example.org/a", "https://example.org/b"]
+
+
+async def test_dropping_every_child_row_alone_advances_the_stored_version(conn: psycopg.AsyncConnection[Any]) -> None:
+    """Children, then none, then children again: each step is a change, and an older replay of any is refused."""
+    await _add_dump_version_columns(conn)
+    await _process(conn, _artist(V1, relations=[_relation(TARGET_A)], links=[_link("a")]))
+    await _process(conn, _artist(V2))
+
+    assert await _artist_version(conn) == V2
+
+    await _process(conn, _artist(V3, relations=[_relation(TARGET_A)], links=[_link("a")]))
+
+    assert await _artist_version(conn) == V3
+
+    await _process(conn, _artist(V2))
+
+    assert await _artist_version(conn) == V3
+
+
+async def test_a_row_stored_before_the_digest_existed_advances_on_a_record_with_no_children(conn: psycopg.AsyncConnection[Any]) -> None:
+    """The upgrade case: the stored `data` has no digest, the first record after it has no child rows."""
+    await _add_dump_version_columns(conn)
+    await _process(conn, _artist(V1, relations=[_relation(TARGET_A)]))
+    await conn.execute("UPDATE musicbrainz.artists SET data = data - '_children_sha256' WHERE mbid = %s", (MBID,))
+
+    await _process(conn, _artist(V2))
+
+    assert await _artist_version(conn) == V2
+
+
+async def test_the_first_load_after_the_change_logs_no_link_event(conn: psycopg.AsyncConnection[Any]) -> None:
+    """Rewriting the row for its new `data` must not look like a change to its Discogs link."""
+    await _add_dump_version_columns(conn)
+    await _process(conn, {**_artist(V1, relations=[_relation(TARGET_A)]), "discogs_artist_id": 400})
+    await _process(conn, _artist(V2, relations=[_relation(TARGET_A)]))
+    before = await _events(conn)
+    await conn.execute("UPDATE musicbrainz.artists SET data = data - '_children_sha256' WHERE mbid = %s", (MBID,))
+
+    await _process(conn, _artist(V2, relations=[_relation(TARGET_A)]))
+
+    assert await _events(conn) == before
+    assert len(before) == 1
+
+
+async def test_a_reload_of_the_same_record_with_its_children_reordered_changes_nothing(conn: psycopg.AsyncConnection[Any]) -> None:
+    await _add_dump_version_columns(conn)
+    relations = [_relation(TARGET_A), _relation(TARGET_B)]
+    links = [_link("a"), _link("b")]
+    await _process(conn, _artist(V1, relations=relations, links=links))
+    async with conn.cursor() as cursor:
+        await cursor.execute("SELECT updated_at, dump_version FROM musicbrainz.artists WHERE mbid = %s", (MBID,))
+        before = await cursor.fetchone()
+
+    reordered = [{key: relation[key] for key in reversed(list(relation))} for relation in reversed(relations)]
+    await _process(conn, _artist(V2, relations=reordered, links=list(reversed(links))))
+
+    async with conn.cursor() as cursor:
+        await cursor.execute("SELECT updated_at, dump_version FROM musicbrainz.artists WHERE mbid = %s", (MBID,))
+        assert await cursor.fetchone() == before

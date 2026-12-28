@@ -100,7 +100,8 @@ def test_documented_commands_load_one_artist(local_run: dict[str, object]) -> No
             time.sleep(0.5)
         assert "started!" in log.read_text(), log.read_text()
 
-        query = next(line for line in blocks["publish"].splitlines() if "psql" in line)
+        queries = [line for line in blocks["publish"].splitlines() if "psql" in line]
+        query = queries[0]
         publish = _sh(f"{exports}\n{blocks['publish']}", env)
         assert publish.returncode == 0, publish.stdout + publish.stderr
         rows = ""
@@ -110,6 +111,10 @@ def test_documented_commands_load_one_artist(local_run: dict[str, object]) -> No
             time.sleep(1)
         assert "Nirvana" in rows, log.read_text()
         assert "(1 row)" in rows
+        assert "20261201" in rows
+        children = "".join(_sh(line, env).stdout for line in queries[1:])
+        assert "member of band" in children
+        assert "official homepage" in children
     finally:
         os.killpg(loader.pid, signal.SIGINT)
         loader.wait(timeout=60)
