@@ -408,6 +408,31 @@ async def test_a_dead_letter_veto_purges_nothing_and_restarts_the_lists(pool: As
 # ── What an unchanged reload costs ──────────────────────────────────────────
 
 
+@contextlib.asynccontextmanager
+async def _autovacuum_paused(pool: AsyncPostgreSQLPool) -> AsyncIterator[None]:
+    """Stop autovacuum for the block, wait out a running worker, and put the setting back after.
+
+    `pg_current_wal_insert_lsn()` is cluster-wide, so whatever autovacuum writes between two
+    readings is charged to the reload, and after a CHECKPOINT each page it touches is logged
+    whole. `ALTER SYSTEM` is persistent, so the reset runs even when the block fails: the crash
+    tests after this one restart the server, and it would come back with autovacuum still off.
+    """
+    if not await _scalar(pool, "SELECT rolsuper FROM pg_roles WHERE rolname = current_user"):
+        pytest.skip("pausing autovacuum needs a superuser")
+    try:
+        await _execute(pool, "ALTER SYSTEM SET autovacuum = off")
+        await _execute(pool, "SELECT pg_reload_conf()")
+        for _attempt in range(100):
+            running = await _scalar(pool, "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'autovacuum worker'")
+            if not running and await _scalar(pool, "SELECT current_setting('autovacuum')") == "off":
+                break
+            await asyncio.sleep(0.1)
+        yield
+    finally:
+        await _execute(pool, "ALTER SYSTEM RESET autovacuum")
+        await _execute(pool, "SELECT pg_reload_conf()")
+
+
 async def _measure_reload(pool: AsyncPostgreSQLPool, mode: ReloadMode, records: list[dict[str, Any]]) -> dict[str, int]:
     """Reload RECORDS after a VACUUM and a CHECKPOINT; return WAL bytes, rows rewritten, and dead tuples left.
 
@@ -444,9 +469,10 @@ async def test_an_unchanged_seen_reload_writes_a_fraction_of_the_touch_reload_s_
     await _run(pool, _processor(ReloadMode.TOUCH), records)
     await _previous_extraction(pool)
 
-    touch = await _measure_reload(pool, ReloadMode.TOUCH, records)
-    shadow = await _measure_reload(pool, ReloadMode.SHADOW, records)
-    seen = await _measure_reload(pool, ReloadMode.SEEN, records)
+    async with _autovacuum_paused(pool):
+        touch = await _measure_reload(pool, ReloadMode.TOUCH, records)
+        shadow = await _measure_reload(pool, ReloadMode.SHADOW, records)
+        seen = await _measure_reload(pool, ReloadMode.SEEN, records)
     print(f"\nunchanged reload of 200 artists, 4,000 relationships, 600 links: touch={touch} shadow={shadow} seen={seen}")
 
     # Touch and shadow still rewrite every child row (4,600) and no entity; seen rewrites nothing.
