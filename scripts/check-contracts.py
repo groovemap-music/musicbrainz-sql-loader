@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PERSISTENCE_PRODUCER_COMMIT = "149f5d42e3bc554655f68c2ffc81f22742331d71"
 SCHEMA_TESTED_RUNTIME_COMMIT = "a81314453ac6d72870d415567d0fac330e5a9278"
-APPLICATION_RUNTIME_COMMIT = "a81314453ac6d72870d415567d0fac330e5a9278"
+APPLICATION_RUNTIME_COMMIT = "a7d41d06190426cb0394cc72a5a48cb9ae63c73f"
 
 
 def digest(path: Path) -> str:
@@ -41,3 +41,7 @@ assert runtime_compatibility["runtime_commit"] == APPLICATION_RUNTIME_COMMIT
 assert runtime_compatibility["producer_contract_commit"] == catalog_source["producer_commit"]
 assert APPLICATION_RUNTIME_COMMIT in pyproject["tool"]["uv"]["override-dependencies"][0]
 assert f"python-libraries.git?rev={APPLICATION_RUNTIME_COMMIT}#{APPLICATION_RUNTIME_COMMIT}" in lockfile
+# The dependency line is hidden from uv's resolver by the override, so compare it with the lock here.
+runtime_requirement = [line for line in pyproject["project"]["dependencies"] if line.startswith("groovemap-runtime")]
+assert len(runtime_requirement) == 1
+assert f'name = "groovemap-runtime"\nversion = "{runtime_requirement[0].rsplit("==", 1)[1]}"\n' in lockfile

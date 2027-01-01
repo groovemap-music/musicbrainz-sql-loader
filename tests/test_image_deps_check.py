@@ -20,7 +20,7 @@ version = "1.2.3"
 
 [[package]]
 name = "groovemap-runtime"
-version = "0.1.0"
+version = "0.3.3"
 """
 EXPORT = """
 orjson==3.13.0
@@ -31,7 +31,7 @@ tzdata==2026.3 ; sys_platform == 'win32'
 LINUX = {"implementation_name": "cpython", "sys_platform": "linux"}
 EXPECTED = {
     "groovemap-musicbrainz-sql-loader": "1.2.3",
-    "groovemap-runtime": "0.1.0",
+    "groovemap-runtime": "0.3.3",
     "orjson": "3.13.0",
     "psycopg-binary": "3.3.5",
 }

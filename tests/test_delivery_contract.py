@@ -26,7 +26,7 @@ import brainztableinator.brainztableinator as service
 
 
 ROOT = Path(__file__).parent.parent
-RUNTIME_REVISION = "a81314453ac6d72870d415567d0fac330e5a9278"
+RUNTIME_REVISION = "a7d41d06190426cb0394cc72a5a48cb9ae63c73f"
 
 
 class _UnreviewedClassError(OperationalError):
@@ -644,3 +644,37 @@ async def test_nothing_subscribes_through_recovery_during_a_hold() -> None:
     with patch.object(service, "schema_missing", ["musicbrainz.artists"]), patch.object(service, "rabbitmq_manager", manager, create=True):
         await service._recover_consumers()
     manager.connect.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_long_outage_leaves_every_delivery_settled_past_the_1025th_failure() -> None:
+    """python-libraries F1: the shared backoff raised OverflowError at the 1025th transient failure in a row.
+
+    `run_delivery` then sent neither ack nor nack, so the message stayed unsettled. This drives the
+    service's real delivery path and its real, shared `outage_backoff` (only the sleep is stubbed)
+    through 1,100 failures in a row and requires every message to be settled with a requeue.
+    """
+    failing = MagicMock()
+    failing.connection.side_effect = OperationalError("database offline")
+    backoff = OutageBackoff(service.SERVICE_NAME)
+    sleep = AsyncMock()
+    deliveries = [StrictDelivery() for _ in range(1_100)]
+    p = _health_state()
+    with (
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+        p[4],
+        p[5],
+        patch.object(service, "connection_pool", failing),
+        patch.object(service, "outage_backoff", backoff),
+        patch("common.outage_backoff.asyncio.sleep", sleep),
+    ):
+        results = [await service.on_data_message(delivery, "artists") for delivery in deliveries]  # type: ignore[arg-type]
+
+    assert backoff.consecutive_failures == 1_100
+    assert sleep.await_count == 1_100
+    assert max(call.args[0] for call in sleep.await_args_list) == backoff.max_delay
+    assert [result.settlement for result in results] == [Settlement.REQUEUE] * 1_100
+    assert [delivery.calls for delivery in deliveries] == [[("nack", True)]] * 1_100

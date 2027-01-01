@@ -21,7 +21,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
     "aio-pika>=10.1.1",
-    "groovemap-runtime[postgres,rabbitmq,otel]==0.1.0",
+    "groovemap-runtime[postgres,rabbitmq,otel]==0.3.3",
     "meteorjson>=3.13.0,<4",
     "psycopg[binary]>=3.3.5",
     "structlog>=26.1.0",
@@ -86,10 +86,14 @@ exclude-newer-package = { meteorjson = "2026-12-10T00:00:00Z", meteorjson-orjson
 # An override also replaces this project's own requirement, so it lists exactly the extras the
 # loader runs with: anything more would enter the `--no-dev` locked set the image installs. The
 # schema producer's `neo4j` extra is therefore declared as a dev dependency below.
-override-dependencies = ["groovemap-runtime[otel,postgres,rabbitmq] @ git+https://github.com/groovemap-music/python-libraries.git@a81314453ac6d72870d415567d0fac330e5a9278"]
+# The override is still required: `groovemap-database-schema` (a dev dependency) requires the runtime at
+# its own older commit, and uv refuses two URLs for one package. It hides the dependency line above from
+# the resolver, so `tests/test_runtime_pin_consistency.py` checks that the line, the source rev, this
+# override, `contracts/runtime/compatibility.json` and `uv.lock` all name the same runtime.
+override-dependencies = ["groovemap-runtime[otel,postgres,rabbitmq] @ git+https://github.com/groovemap-music/python-libraries.git@a7d41d06190426cb0394cc72a5a48cb9ae63c73f"]
 
 [tool.uv.sources]
-groovemap-runtime = { git = "https://github.com/groovemap-music/python-libraries.git", rev = "a81314453ac6d72870d415567d0fac330e5a9278" }
+groovemap-runtime = { git = "https://github.com/groovemap-music/python-libraries.git", rev = "a7d41d06190426cb0394cc72a5a48cb9ae63c73f" }
 groovemap-database-schema = { git = "https://github.com/groovemap-music/database-schema.git", rev = "149f5d42e3bc554655f68c2ffc81f22742331d71" }
 
 [tool.ruff]
