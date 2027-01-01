@@ -3,19 +3,38 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
-## Unreleased
+## v0.11.0 (2027-01-01)
 
 ### Release notes
 
+#### Before you upgrade
+
+Do these in order. The detail is under "Breaking changes" and "Other changes" below.
+
+1. **Producer: `musicbrainz-ingestion` v0.4.0 or later** (v0.7.0 is the latest). From v0.2.0 (`b5aebc2`, "compute the content hash for every MusicBrainz event") the parsers for artists, labels, release groups and releases all set `sha256` to the SHA-256 of the record's data, where they had written an empty string. From v0.4.0 (`0fcace8`, "stamp dump_version on every MusicBrainz data message") every record carries a `dump_version`, and a record without one never replaces a row that has one, so updates from a v0.2.0 to v0.3.x producer are acknowledged and skipped without an error once a row holds a version. A message already queued, or in a dead-letter queue, from an older producer has none and is dead-lettered on its first delivery. Replaying it fails again, so purge it and publish the extraction again from a current producer.
+2. **Schema: `groovemap-database-schema` v0.19.0**, the version this loader pins and is tested against. Apply it with the loaders stopped: `uv run python scripts/apply-schema.py` with the `POSTGRES_*` variables of the target database set (README, "Run it locally"). The loader now checks every table and column it writes at start-up, and exits 1 naming what is missing when the schema lacks any.
+3. **Ports:** `POSTGRES_PORT`, or the port in `POSTGRES_HOST` (`host:port`), must be a whole number from 1 to 65535, or blank (5432). Anything else, such as `abc`, `0` or `99999`, stops the service at start-up. Before, `abc` silently became 5432.
+4. **Plan the first load.** The loader writes every entity row once, because each row's `data` gains `_children_sha256`. An update in PostgreSQL writes a new row version and leaves the old one until vacuum, so the four entity tables (`musicbrainz.artists`, `labels`, `releases`, `release_groups`) can take up to about their current size again on disk, and the rewrite is written to the WAL, until autovacuum reclaims it. Vacuum makes that space reusable but does not return it to the operating system. Check free disk against the current size of those four tables before the first load.
+5. **Coming from before v0.10.0,** do what the v0.10.0 section below still asks: apply database-schema v0.19.0 (step 2), and if you run `RELOAD_MODE=seen`, do one full reload in `shadow` first and check every `Seen-list shadow for musicbrainz.<kind>` line. Also purge dead letters instead of replaying them, update any health probe that reads `current_task`, and remove unknown command-line arguments.
+
 #### Breaking changes
 
-- **A record without `sha256` is dead-lettered.** The producer's event schema requires it on every record, and `musicbrainz-ingestion` v0.6.1 and later always sends it. A record without one, or with one that is not a non-empty string, is refused on its first delivery with `ValidationError`, before a database connection is taken. Fix the producer, not the loader.
+- **A database without the loader's tables now stops the loader at start-up, and holds consumption at run time.** Before, a missing table, column or schema dead-lettered records. Now start-up checks the entity tables, `musicbrainz.relationships`, `musicbrainz.external_links`, `public.provider_aliases`, `public.identity_link_events` and every entity column a write names. A gap is retried, then the loader exits 1 naming what is missing and `uv run python scripts/apply-schema.py`, before any consumer starts. Check `POSTGRES_DATABASE` and apply the schema before you deploy. At run time a confirmed gap cancels the consumers, leaves every message in its queue and re-probes with backoff (2 s doubling to 60 s) until the schema is whole; `/health` answers 503 `unhealthy` with `schema_missing` meanwhile. A start-up probe of the `dump_version` ordering guard that errors is retried four times, then stops the loader, instead of disabling the guard. See `docs/database-resilience.md`.
+- **A record without `sha256` is dead-lettered.** The producer's event schema requires it on every record, and `musicbrainz-ingestion` v0.2.0 and later always sends it. A record without one, or with one that is not a non-empty string, is refused on its first delivery with `ValidationError`, before a database connection is taken. Fix the producer, not the loader.
 
 #### Other changes
 
-- **Moves `groovemap-runtime` from 0.1.0 to 0.3.3.** A long database outage no longer leaves deliveries unsettled. The shared requeue delay doubled on every transient failure in a row, and at the 1025th failure in a row the calculation overflowed and raised. `run_delivery` then sent neither ack nor nack, so the message sat unacknowledged until the channel closed. With a few deliveries in flight at the 60 s cap that is hours, not days, away. Now the delay stays at 60 s however long the outage lasts, and a wait that raises still requeues the message. Other changes from 0.1.0 that you can notice: **a bad port now stops the service at start-up.** `POSTGRES_PORT`, or the port in `POSTGRES_HOST` (`host:port`), must be a whole number from 1 to 65535. Before, `abc` silently became 5432 and `99999` or `-5` were passed on to the driver. Check every environment that sets either one (compose files, secrets, Helm values) before you deploy; a blank port still means 5432. The library's `NEO4J_TLS_ENABLED` and `NEO4J_TLS_VERIFY` parsing is stricter too (an unknown value stops the service, and `on` now turns TLS on instead of being ignored), but this loader has no Neo4j connection and reads neither. No schema change and no other configuration change.
+- **urllib3 moves from 2.8.0 to 2.8.1,** which fixes four security problems of 2.8.0.
+- **Moves `groovemap-runtime` from 0.1.0 to 0.3.3.** A long database outage no longer leaves deliveries unsettled. The shared requeue delay doubled on every transient failure in a row, and at the 1025th failure in a row the calculation overflowed and raised. `run_delivery` then sent neither ack nor nack, so the message sat unacknowledged until the channel closed. With a few deliveries in flight at the 60 s cap that is hours, not days, away. Now the delay stays at 60 s however long the outage lasts, and a wait that raises still requeues the message. The bad-port check is in "Before you upgrade". No schema change and no other configuration change.
 - **A change in a record's relationships or external links alone now advances the stored `dump_version`.** Before, only a changed entity field or a changed producer `sha256` did, so an older record replayed after such a change brought back the relationships and links the newer dump dropped. The loader now stores a digest of the two lists in `data._children_sha256`, independent of the producer's hash. The digest is order-independent, so a reload with the same relations in another order changes nothing. **One-time cost:** the first load after upgrading rewrites every entity row once, because each row's `data` gains the key. Expect a longer first load and table bloat until autovacuum catches up. No link event is written for it. Later loads skip unchanged rows as before.
 - The README sample message carries `dump_version`, `sha256`, one relation and one external link, and step 4 prints those rows.
+
+### Fix
+
+- **deps**: update urllib3 to 2.8.1
+- **deps**: update groovemap-runtime to 0.3.3 so a long outage no longer leaves deliveries unsettled
+- **loader**: advance the stored version when only relations or links change, and require sha256
+- **loader**: hold consumption when the schema is missing and stop when the ordering-guard probe fails
 
 ## v0.10.0 (2026-12-25)
 
