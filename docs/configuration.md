@@ -14,7 +14,9 @@ a `_FILE` form read the value from that path and take precedence over the plain 
 | `RABBITMQ_USERNAME` | Yes | RabbitMQ user |
 | `RABBITMQ_PASSWORD` | Yes | RabbitMQ password |
 
-`POSTGRES_PORT` defaults to `5432` unless `POSTGRES_HOST` includes a port.
+`POSTGRES_PORT` defaults to `5432` unless `POSTGRES_HOST` includes a port (`host:6432`). A port, in either
+place, must be a whole number from `1` to `65535`; anything else (`abc`, `0`, `99999`, `-5`) stops the service at
+start-up with an error naming the setting. A blank port uses the default, and spaces around the host are ignored.
 `RABBITMQ_HOST` defaults to `rabbitmq`, and `RABBITMQ_PORT` defaults to `5672`.
 Credentials have no defaults.
 

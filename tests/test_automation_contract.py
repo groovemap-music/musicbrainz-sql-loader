@@ -8,7 +8,7 @@ ROOT = Path(__file__).parent.parent
 # A pin is '@<40 lowercase hex> # vX.Y.Z'. The revision itself is not asserted: a release bump moves it, and
 # scripts/check_automation_pin.py (tests/test_automation_pin.py) proves it is the commit its tag names.
 PIN = r"([0-9a-f]{40}) # (v[0-9]+\.[0-9]+\.[0-9]+)$"
-PYTHON_LIBRARIES_REVISION = "a81314453ac6d72870d415567d0fac330e5a9278"
+PYTHON_LIBRARIES_REVISION = "a7d41d06190426cb0394cc72a5a48cb9ae63c73f"
 
 
 def test_reusable_workflows_are_immutably_pinned() -> None:

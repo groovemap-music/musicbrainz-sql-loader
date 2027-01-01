@@ -72,6 +72,10 @@ for example an index row larger than the btree maximum): the record itself is th
 retrying would requeue the same message indefinitely and stall its consumer. The shared
 `is_permanent_operational_error` in `groovemap-runtime` defines that allow-list.
 
+The delay stays at the 60 s cap however long the outage lasts. Before `groovemap-runtime` 0.3.3 the
+calculation overflowed at the 1025th failure in a row and the delivery was left unsettled; now a wait that
+raises still requeues the message, without pacing.
+
 ## Missing schema
 
 A database without the tables the loader writes (a wrong `POSTGRES_DATABASE`, or the schema step

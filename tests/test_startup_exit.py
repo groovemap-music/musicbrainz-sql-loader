@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import brainztableinator.brainztableinator as service
+from brainztableinator.config import MusicBrainzSQLLoaderConfig
 
 
 if TYPE_CHECKING:
@@ -74,6 +75,32 @@ def _assert_exit_1(started: dict[str, Any]) -> None:
 def test_cli_exits_1_on_configuration_error(started: dict[str, Any]) -> None:
     started["config_class"].from_env.side_effect = ValueError("Missing env vars")
     _assert_exit_1(started)
+
+
+REQUIRED_ENV = {
+    "RABBITMQ_USERNAME": "user",
+    "RABBITMQ_PASSWORD": "secret-not-logged",
+    "POSTGRES_HOST": "db.example.test",
+    "POSTGRES_USERNAME": "user",
+    "POSTGRES_PASSWORD": "secret-not-logged",
+    "POSTGRES_DATABASE": "musicbrainz",
+}
+
+
+@pytest.mark.parametrize("port", ["abc", "99999", "-5", "0"])
+def test_cli_exits_1_at_startup_on_a_bad_postgres_port(started: dict[str, Any], port: str) -> None:
+    """groovemap-runtime 0.3.x rejects a bad POSTGRES_PORT; 0.1.0 fell back to 5432 and started."""
+    started["config_class"].from_env.side_effect = MusicBrainzSQLLoaderConfig.from_env
+    with patch.dict(os.environ, {**REQUIRED_ENV, "POSTGRES_PORT": port}):
+        _assert_exit_1(started)
+    started["pool"].initialize.assert_not_awaited()
+
+
+def test_a_good_postgres_port_and_a_host_with_a_port_still_start_up() -> None:
+    with patch.dict(os.environ, {**REQUIRED_ENV, "POSTGRES_PORT": "6432"}):
+        assert MusicBrainzSQLLoaderConfig.from_env().postgres_host.endswith(":6432")
+    with patch.dict(os.environ, {**REQUIRED_ENV, "POSTGRES_HOST": "db.example.test:6433"}):
+        assert MusicBrainzSQLLoaderConfig.from_env().postgres_host.endswith(":6433")
 
 
 def test_cli_exits_1_when_pool_initialization_fails(started: dict[str, Any]) -> None:
